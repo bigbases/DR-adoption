@@ -1,7 +1,7 @@
 # data and results live outside the repository (see README, Paths)
-datasets/
-outputs/
-results/
+/datasets/
+/outputs/
+/results/
 __pycache__/
 *.pyc
 .DS_Store
