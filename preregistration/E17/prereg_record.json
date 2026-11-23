@@ -1,0 +1,13 @@
+{
+ "file": "/data_ssd/DR_GM/analyses/E17/README_prereg_frozen.md",
+ "sha256": "da60759f6d51816e9162df185a3a0255ea39ff65e7aede3fa11496ab27bd8cc7",
+ "saved": "2026-10-01 16:51:44 KST",
+ "hashed": "2026-10-01 16:51:44 KST",
+ "amendment1": {
+  "file": "/data_ssd/DR_GM/analyses/E17/README_prereg_amendment1.md",
+  "sha256": "ab9af6096ac3650a52f933f3b1a92db696970e88aad794d4786ffee99b22111f",
+  "saved": "2026-10-01 16:56:34 KST",
+  "hashed": "2026-10-01 16:56:35 KST",
+  "note": "before any real-data fit; based on synthetic test only"
+ }
+}

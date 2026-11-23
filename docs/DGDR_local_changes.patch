@@ -1,0 +1,2472 @@
+diff --git a/algorithms.py b/algorithms.py
+index 1954af7..9a161b6 100644
+--- a/algorithms.py
++++ b/algorithms.py
+@@ -12,7 +12,16 @@ import utils.misc as misc
+ from utils.validate import algorithm_validate
+ import modeling.model_manager as models
+ from modeling.losses import DahLoss
+-from modeling.nets import LossValley, AveragedModel
++from modeling.nets import LossValley, AveragedModel, QuadrantHead, QuadrantNet
++from modeling.adaptcj import AlphaController, Normalize, batch_color_jitter, log_summary
++from modeling.metacj import MetaAlpha, meta_color_jitter
++from modeling.metacj import log_summary as log_meta_summary
++from modeling.clustercj import ClusterAssignment, ClusterCounter
++from modeling.pcol import pcol_loss, SimLogger
++from modeling.wneg import wneg_loss
++from modeling.ndcl import ndcl_loss
++from modeling.softtarget import build_targets, soft_ce, target_geometry
++from modeling.pcol import log_summary as log_pcol_summary
+ from dataset.data_manager import get_post_FundusAug
+ 
+ from backpack import backpack, extend
+@@ -20,13 +29,31 @@ from backpack.extensions import BatchGrad
+ 
+ ALGORITHMS = [
+     'ERM',
++    'CoralDG',
++    'SoftCoralDG',
++    'CoralGDRNet',
+     'GDRNet',
+     'GREEN',
+     'CABNet',
+     'MixupNet',
+     'MixStyleNet',
+     'Fishr',
+-    'DRGen'
++    'DRGen',
++    'GDRNetQuad',
++    'GDRNetGMax',
++    'AdaINSwap',
++    'AdaINBank',
++    'AdaptCJ',
++    'MetaCJ',
++    'ClusterCJ',
++    'PCOL',
++    'ERMNdcl',
++    'GDRNetNdcl',
++    'SoftCE',
++    'GDRNetSoft',
++    'CornGDRNet',
++    'CornERM',
++    'CornBW',
+     ]
+ 
+ def get_algorithm_class(algorithm_name):
+@@ -49,6 +76,10 @@ class Algorithm(torch.nn.Module):
+         super(Algorithm, self).__init__()
+         self.cfg = cfg
+         self.epoch = 0
++        # dataset indices of the current batch, set by main.py. Passed as an
++        # attribute rather than a fifth minibatch element because six update()
++        # implementations unpack minibatch into exactly four names.
++        self.img_index = None
+ 
+     def update(self, minibatches):
+         raise NotImplementedError
+@@ -126,14 +157,123 @@ class ERM(Algorithm):
+     def predict(self, x):
+         return self.classifier(self.network(x))
+     
++class _CoralHead(nn.Module):
++    """CORAL head: shared linear + K-1 bias terms for cumulative logits."""
++    def __init__(self, in_features, num_classes):
++        super().__init__()
++        self.fc = nn.Linear(in_features, 1, bias=False)
++        self.biases = nn.Parameter(torch.zeros(num_classes - 1))
++
++    def forward(self, x):
++        return self.fc(x) + self.biases  # (B, K-1)
++
++
++class CoralDG(ERM):
++    """CORAL ordinal regression for domain generalization."""
++    def __init__(self, num_classes, cfg):
++        super().__init__(num_classes, cfg)
++        feat_dim = self.network.out_features()
++        self.classifier = _CoralHead(feat_dim, num_classes)
++        self.num_classes = num_classes
++        self.optimizer = torch.optim.SGD(
++            [{"params": self.network.parameters()},
++             {"params": self.classifier.parameters()}],
++            lr=cfg.LEARNING_RATE, momentum=cfg.MOMENTUM,
++            weight_decay=cfg.WEIGHT_DECAY, nesterov=True)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++        features = self.network(image)
++        cum_logits = self.classifier(features)  # (B, K-1)
++        levels = (label.unsqueeze(1) >
++                  torch.arange(self.num_classes - 1, device=label.device)).float()
++        loss = F.binary_cross_entropy_with_logits(cum_logits, levels)
++        loss.backward()
++        self.optimizer.step()
++        return {'loss': loss}
++
++    def predict(self, x):
++        cum_logits = self.classifier(self.network(x))  # (B, K-1)
++        cum_probs = torch.sigmoid(cum_logits)
++        K = self.num_classes
++        cp = torch.zeros(x.size(0), K, device=x.device)
++        cp[:, 0] = 1 - cum_probs[:, 0]
++        for k in range(1, K - 1):
++            cp[:, k] = cum_probs[:, k - 1] - cum_probs[:, k]
++        cp[:, K - 1] = cum_probs[:, K - 2]
++        return torch.log(cp.clamp(min=1e-7))
++
++
++class SoftCoralDG(CoralDG):
++    """CoralDG with soft cumulative probability targets from an anchor model."""
++    def __init__(self, num_classes, cfg):
++        super().__init__(num_classes, cfg)
++        self._load_soft_labels(cfg)
++
++    def _load_soft_labels(self, cfg):
++        import pickle
++        pkl_path = os.path.join(cfg.DATASET.ROOT, 'soft_cumprobs.pkl')
++        with open(pkl_path, 'rb') as f:
++            soft_map = pickle.load(f)
++
++        split_dir = os.path.join(cfg.DATASET.ROOT, 'splits')
++        ordered_probs = []
++        for domain in cfg.DATASET.SOURCE_DOMAINS:
++            split_file = os.path.join(split_dir, f'{domain}_train.txt')
++            with open(split_file) as f:
++                for line in f:
++                    fname = line.strip().split()[0]
++                    ordered_probs.append(soft_map[fname])
++
++        self.soft_targets = torch.tensor(
++            np.stack(ordered_probs), dtype=torch.float32).cuda()
++        logging.info(f'SoftCoralDG: loaded {len(ordered_probs)} soft targets')
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++        features = self.network(image)
++        cum_logits = self.classifier(features)
++        levels = self.soft_targets[self.img_index]
++        loss = F.binary_cross_entropy_with_logits(cum_logits, levels)
++        loss.backward()
++        self.optimizer.step()
++        return {'loss': loss}
++
++
+ # Our method
+ class GDRNet(ERM):
+     def __init__(self, num_classes, cfg):
+         super(GDRNet, self).__init__(num_classes, cfg)
+         self.fundusAug = get_post_FundusAug(cfg)
++        # SOFT_MODE defaults to 'none', which leaves DahLoss on the exact
++        # nn.CrossEntropyLoss path it has always used, so plain GDRNet stays
++        # reproducible run for run. GDRNetSoft flips it; see that class.
+         self.criterion = DahLoss(beta= cfg.GDRNET.BETA, max_iteration = cfg.EPOCHS, \
+                                 training_domains = cfg.DATASET.SOURCE_DOMAINS, temperature = cfg.GDRNET.TEMPERATURE, \
+-                                scaling_factor = cfg.GDRNET.SCALING_FACTOR)
++                                scaling_factor = cfg.GDRNET.SCALING_FACTOR, \
++                                soft_mode = cfg.GDRNET.SOFT_MODE, \
++                                soft_param = cfg.GDRNET.SOFT_PARAM, \
++                                num_classes = num_classes, \
++                                use_weights = cfg.GDRNET.USE_WEIGHTS)
++        if not cfg.GDRNET.USE_WEIGHTS:
++            # loud, because this is an ablation of the published model and a
++            # run with it silently on would look like plain GDRNet in the table
++            logging.info('GDRNet class/domain reweighting DISABLED '
++                         '(ablation) -- loss_sup is a plain mean')
++        if cfg.GDRNET.SOFT_MODE != 'none':
++            geo = target_geometry(num_classes, cfg.GDRNET.SOFT_MODE,
++                                  cfg.GDRNET.SOFT_PARAM)
++            logging.info('GDRNet soft target mode={} param={}'.format(
++                cfg.GDRNET.SOFT_MODE, cfg.GDRNET.SOFT_PARAM))
++            logging.info('SoftCE target row: [{}]'.format(', '.join(
++                '{:.4f}'.format(v)
++                for v in self.criterion.soft_targets[0].tolist())))
++            # logged under the same key SoftCE uses, so collect_* scripts and
++            # the geometry section read GDRNetSoft without a special case.
++            logging.info('SoftCE target cos by |dy|: [{}]'.format(', '.join(
++                '{:.4f}'.format(v) for v in geo)))
+                                     
+     def img_process(self, img_tensor, mask_tensor, fundusAug):
+         
+@@ -166,6 +306,372 @@ class GDRNet(ERM):
+         self.epoch = epoch
+         return self.criterion.update_alpha(epoch)
+ 
++class GDRNetSoft(GDRNet):
++    """GDRNet with the ordinal soft target in place of its one-hot CE.
++
++    Everything else is the GDRNet original: FundusAug, the contrastive term,
++    the class and domain reweighting, the alpha schedule, the backbone, the
++    optimizer. The only edit is inside DahLoss's supervised term,
++
++        nn.CrossEntropyLoss(reduction='none')  ->  soft_ce(..., 'none')
++
++    against t_k proportional to exp(-|k-y| / T) with an absorbing boundary.
++    The per-sample shape is preserved on purpose: DahLoss multiplies the CE by
++    class_weight * domain_weight before averaging, and that reweighting is
++    GDRNet's whole answer to the label imbalance. Reducing early would delete
++    it and the arm would no longer be GDRNet plus one change.
++
++    WHY THIS RUN EXISTS
++
++    The soft target has only ever been tested on ERM. It gained AUC 6/6 there
++    (+0.038 mean over ERM_nohue) and the matched control established the gain
++    comes from grade ORDER rather than from softening. But ERM's mean AUC is
++    0.7555 and GDRNet's is 0.8252 -- the arm was validated against a baseline
++    that a published method beats by more than our contribution adds. Whether
++    ordinal targets add anything ON TOP of FundusAug plus contrastive learning
++    is a different question, and it is the one a paper would actually be asked.
++
++    Three outcomes, all informative:
++
++        GDRNetSoft > GDRNet   the ordinal target is complementary to GDRNet's
++                              augmentation and contrast. This is the result
++                              that makes the method publishable on its own.
++        GDRNetSoft ~ GDRNet   GDRNet already captures whatever the ordering
++                              supplies -- most likely through the contrastive
++                              term, which shapes the same feature geometry the
++                              soft target shapes from the output side.
++        GDRNetSoft < GDRNet   the two mechanisms conflict. Worth knowing before
++                              any attempt to combine them.
++
++    NOT COMBINED WITH nohue, deliberately. GDRNet reads COLORJITTER_H = 0.05,
++    not BASIC_CJ, so --basic_cj is silently ignored on this path (data_manager
++    branches at get_dataset). Its hue is already 1/6 of the ERM default, which
++    is most of what nohue was removing. Changing it would need a new CLI knob
++    and would confound the loss change with a transform change.
++    """
++    pass
++
++
++class CoralGDRNet(GDRNet):
++    """GDRNet with CORAL ordinal head instead of softmax classifier.
++
++    Keeps FundusAug, contrastive loss, class/domain reweighting, alpha
++    schedule. Only the supervised term changes: CE on K logits becomes
++    BCE on K-1 cumulative logits.
++    """
++    def __init__(self, num_classes, cfg):
++        super().__init__(num_classes, cfg)
++        feat_dim = self.network.out_features()
++        self.classifier = _CoralHead(feat_dim, num_classes)
++        self.num_classes = num_classes
++        self.optimizer = torch.optim.SGD(
++            [{"params": self.network.parameters()},
++             {"params": self.classifier.parameters()}],
++            lr=cfg.LEARNING_RATE, momentum=cfg.MOMENTUM,
++            weight_decay=cfg.WEIGHT_DECAY, nesterov=True)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        image_new, image_ori = self.img_process(image, mask, self.fundusAug)
++        features_ori = self.network(image_ori)
++        features_new = self.network(image_new)
++        cum_logits = self.classifier(features_new)  # (B, K-1)
++
++        # CORAL supervised loss (per-sample, same shape as DahLoss expects)
++        levels = (label.unsqueeze(1) >
++                  torch.arange(self.num_classes - 1, device=label.device)).float()
++        loss_sup = F.binary_cross_entropy_with_logits(
++            cum_logits, levels, reduction='none').mean(dim=1)  # (B,)
++
++        # Class/domain reweighting from DahLoss
++        domain_weight, class_weight = self.criterion.get_weights(label, domain)
++        if self.criterion.use_weights:
++            loss_sup = (torch.mean(loss_sup * class_weight * domain_weight)
++                        / (torch.mean(domain_weight) * torch.mean(class_weight)))
++        else:
++            loss_sup = torch.mean(loss_sup)
++
++        # Contrastive loss (unchanged from GDRNet)
++        features_multi = torch.stack([features_ori, features_new], dim=1)
++        features_multi = F.normalize(features_multi, p=2, dim=2)
++        loss_unsup = torch.mean(self.criterion.UnsupLoss(features_multi))
++
++        alpha = self.criterion.alpha
++        loss = (1 - alpha) * loss_sup + alpha * loss_unsup / self.criterion.scaling_factor
++
++        loss.backward()
++        self.optimizer.step()
++
++        return {'loss': loss.item(), 'loss_sup': loss_sup.item(),
++                'loss_unsup': loss_unsup.item()}
++
++    def save_model(self, log_path):
++        logging.info("Saving best model...")
++        torch.save(self.network.state_dict(), os.path.join(log_path, 'best_model.pth'))
++        torch.save(self.classifier.state_dict(), os.path.join(log_path, 'best_classifier.pth'))
++
++    def renew_model(self, log_path):
++        self.network.load_state_dict(torch.load(os.path.join(log_path, 'best_model.pth')))
++        self.classifier.load_state_dict(torch.load(os.path.join(log_path, 'best_classifier.pth')))
++
++    def predict(self, x):
++        cum_logits = self.classifier(self.network(x))
++        cum_probs = torch.sigmoid(cum_logits)
++        K = self.num_classes
++        cp = torch.zeros(x.size(0), K, device=x.device)
++        cp[:, 0] = 1 - cum_probs[:, 0]
++        for k in range(1, K - 1):
++            cp[:, k] = cum_probs[:, k - 1] - cum_probs[:, k]
++        cp[:, K - 1] = cum_probs[:, K - 2]
++        return torch.log(cp.clamp(min=1e-7))
++
++
++class CornGDRNet(GDRNet):
++    """GDRNet with CORN (independent weight) ordinal head.
++
++    Unlike CoralGDRNet (shared weight + K-1 biases), CORN uses K-1
++    independent binary classifiers. Each boundary k is trained only on
++    samples with grade > k-1 (conditional training), so majority-class
++    gradients don't drown minority boundaries.
++    """
++    def __init__(self, num_classes, cfg):
++        super().__init__(num_classes, cfg)
++        feat_dim = self.network.out_features()
++        self.classifier = nn.Linear(feat_dim, num_classes - 1)
++        self.num_classes = num_classes
++        self.optimizer = torch.optim.SGD(
++            [{"params": self.network.parameters()},
++             {"params": self.classifier.parameters()}],
++            lr=cfg.LEARNING_RATE, momentum=cfg.MOMENTUM,
++            weight_decay=cfg.WEIGHT_DECAY, nesterov=True)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        image_new, image_ori = self.img_process(image, mask, self.fundusAug)
++        features_ori = self.network(image_ori)
++        features_new = self.network(image_new)
++        logits = self.classifier(features_new)  # (B, K-1)
++
++        # CORN loss: conditional training per boundary
++        loss_sup = self._corn_loss(logits, label)
++
++        # Class/domain reweighting (applied to per-sample loss)
++        # CORN's conditional subsets make per-sample reweighting ill-defined,
++        # so we use the scalar loss directly.
++
++        # Contrastive loss (unchanged from GDRNet)
++        features_multi = torch.stack([features_ori, features_new], dim=1)
++        features_multi = F.normalize(features_multi, p=2, dim=2)
++        loss_unsup = torch.mean(self.criterion.UnsupLoss(features_multi))
++
++        alpha = self.criterion.alpha
++        loss = (1 - alpha) * loss_sup + alpha * loss_unsup / self.criterion.scaling_factor
++
++        loss.backward()
++        self.optimizer.step()
++
++        return {'loss': loss.item(), 'loss_sup': loss_sup.item(),
++                'loss_unsup': loss_unsup.item()}
++
++    def _corn_loss(self, logits, labels):
++        """CORN loss: each boundary k trains on samples with grade > k-1."""
++        num_examples = 0
++        losses = 0.0
++        for k in range(self.num_classes - 1):
++            mask = labels > k - 1
++            if mask.sum() < 1:
++                continue
++            binary_label = (labels[mask] > k).float()
++            pred_logit = logits[mask, k]
++            loss_k = F.binary_cross_entropy_with_logits(pred_logit, binary_label, reduction='sum')
++            losses += loss_k
++            num_examples += mask.sum()
++        if num_examples == 0:
++            return torch.tensor(0.0, device=logits.device, requires_grad=True)
++        return losses / num_examples
++
++    def predict(self, x):
++        logits = self.classifier(self.network(x))
++        cond_probs = torch.sigmoid(logits)  # (B, K-1)
++        # Cumulative product → P(Y > k)
++        cum_probs = torch.cumprod(cond_probs, dim=1)
++        K = self.num_classes
++        cp = torch.zeros(x.size(0), K, device=x.device)
++        cp[:, 0] = 1 - cum_probs[:, 0]
++        for k in range(1, K - 1):
++            cp[:, k] = cum_probs[:, k - 1] - cum_probs[:, k]
++        cp[:, K - 1] = cum_probs[:, K - 2]
++        return torch.log(cp.clamp(min=1e-7))
++
++    def save_model(self, log_path):
++        logging.info("Saving best model...")
++        torch.save(self.network.state_dict(), os.path.join(log_path, 'best_model.pth'))
++        torch.save(self.classifier.state_dict(), os.path.join(log_path, 'best_classifier.pth'))
++
++    def renew_model(self, log_path):
++        self.network.load_state_dict(torch.load(os.path.join(log_path, 'best_model.pth')))
++        self.classifier.load_state_dict(torch.load(os.path.join(log_path, 'best_classifier.pth')))
++
++
++class CornBW(CornGDRNet):
++    """CornGDRNet with per-boundary balanced weighting."""
++    def _corn_loss(self, logits, labels):
++        num_examples = 0
++        losses = 0.0
++        for k in range(self.num_classes - 1):
++            mask = labels > k - 1
++            if mask.sum() < 1:
++                continue
++            binary_label = (labels[mask] > k).float()
++            pred_logit = logits[mask, k]
++            n_pos = binary_label.sum().clamp(min=1)
++            n_neg = (binary_label.numel() - n_pos).clamp(min=1)
++            pw = (n_neg / n_pos).clamp(min=0.1, max=10.0)
++            loss_k = F.binary_cross_entropy_with_logits(
++                pred_logit, binary_label, pos_weight=pw, reduction='sum')
++            losses += loss_k
++            num_examples += mask.sum()
++        if num_examples == 0:
++            return torch.tensor(0.0, device=logits.device, requires_grad=True)
++        return losses / num_examples
++
++
++class CornERM(ERM):
++    """ERM with CORN ordinal head — no contrastive loss, no FundusAug."""
++    def __init__(self, num_classes, cfg):
++        super().__init__(num_classes, cfg)
++        feat_dim = self.network.out_features()
++        self.classifier = nn.Linear(feat_dim, num_classes - 1)
++        self.num_classes = num_classes
++        self.optimizer = torch.optim.SGD(
++            [{"params": self.network.parameters()},
++             {"params": self.classifier.parameters()}],
++            lr=cfg.LEARNING_RATE, momentum=cfg.MOMENTUM,
++            weight_decay=cfg.WEIGHT_DECAY, nesterov=True)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++        features = self.network(image)
++        logits = self.classifier(features)
++        loss = self._corn_loss(logits, label)
++        loss.backward()
++        self.optimizer.step()
++        return {'loss': loss.item()}
++
++    def _corn_loss(self, logits, labels):
++        num_examples = 0
++        losses = 0.0
++        for k in range(self.num_classes - 1):
++            mask = labels > k - 1
++            if mask.sum() < 1:
++                continue
++            binary_label = (labels[mask] > k).float()
++            pred_logit = logits[mask, k]
++            loss_k = F.binary_cross_entropy_with_logits(pred_logit, binary_label, reduction='sum')
++            losses += loss_k
++            num_examples += mask.sum()
++        if num_examples == 0:
++            return torch.tensor(0.0, device=logits.device, requires_grad=True)
++        return losses / num_examples
++
++    def predict(self, x):
++        logits = self.classifier(self.network(x))
++        cond_probs = torch.sigmoid(logits)
++        cum_probs = torch.cumprod(cond_probs, dim=1)
++        K = self.num_classes
++        cp = torch.zeros(x.size(0), K, device=x.device)
++        cp[:, 0] = 1 - cum_probs[:, 0]
++        for k in range(1, K - 1):
++            cp[:, k] = cum_probs[:, k - 1] - cum_probs[:, k]
++        cp[:, K - 1] = cum_probs[:, K - 2]
++        return torch.log(cp.clamp(min=1e-7))
++
++
++class GDRNetQuad(GDRNet):
++    """L1: GDRNet with the GAP classifier replaced by a quadrant head.
++
++    Only the classification path changes. FundusAug, DahLoss, the backbone and
++    the optimizer are the GDRNet originals, and DahLoss still contrasts the GAP
++    features, so any delta is attributable to the pooling change alone.
++
++    Parameter count matches the GDRNet baseline: the fc is 2048 -> 5 either way,
++    shared across the four quadrants rather than one per quadrant.
++    """
++    def __init__(self, num_classes, cfg):
++        super(GDRNetQuad, self).__init__(num_classes, cfg)
++
++        aggregate = getattr(cfg, 'QUAD_AGGREGATE', 'mean')
++        self.classifier = QuadrantHead(self.network.out_features(), num_classes,
++                                       aggregate=aggregate).cuda()
++        # rebuild the optimizer so it owns the new head instead of the discarded fc
++        self.optimizer = torch.optim.SGD(
++            [{"params": self.network.parameters()},
++             {"params": self.classifier.parameters()}],
++            lr=cfg.LEARNING_RATE,
++            momentum=cfg.MOMENTUM,
++            weight_decay=cfg.WEIGHT_DECAY,
++            nesterov=True)
++        logging.info('[GDRNetQuad] quadrant head active (aggregate={})'.format(aggregate))
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        image_new, image_ori = self.img_process(image, mask, self.fundusAug)
++        # GAP vectors feed DahLoss's contrastive term exactly as in GDRNet;
++        # the layer4 map feeds the quadrant classifier.
++        _, features_ori = self.network.forward_map(image_ori)
++        map_new, features_new = self.network.forward_map(image_new)
++        output_new = self.classifier(map_new)
++
++        loss, loss_dict_iter = self.criterion([output_new], [features_ori, features_new], label, domain)
++
++        loss.backward()
++        self.optimizer.step()
++
++        return loss_dict_iter
++
++    def predict(self, x):
++        feature_map, _ = self.network.forward_map(x)
++        return self.classifier(feature_map)
++
++
++class GDRNetGMax(GDRNetQuad):
++    """Control arm for L1: global max-pool instead of the 2x2 quadrant split.
++
++        layer4 [B,2048,7,7] -> adaptive_max_pool2d(1) -> [B,2048] -> fc -> [B,5]
++
++    L1 changed two things at once relative to the GAP baseline: average pooling
++    became max pooling, AND the map was split into quadrants. This arm changes
++    only the first, so comparing the three tells them apart:
++
++        gmax ~= quad  -> the split is irrelevant; max vs avg is the whole effect
++        gmax <  quad  -> the spatial split contributes on its own
++        gmax >  quad  -> the split actively hurts
++
++    Everything else (backbone, FundusAug, DahLoss on GAP features, optimizer)
++    is inherited unchanged from GDRNetQuad, and the fc is 2048 -> 5 in all three
++    arms, so parameter count is identical throughout.
++    """
++    def __init__(self, num_classes, cfg):
++        super(GDRNetGMax, self).__init__(num_classes, cfg)
++        # same head class with a 1x1 grid: one cell, so aggregation is a no-op
++        self.classifier = QuadrantHead(self.network.out_features(), num_classes,
++                                       aggregate='mean', grid=1).cuda()
++        self.optimizer = torch.optim.SGD(
++            [{"params": self.network.parameters()},
++             {"params": self.classifier.parameters()}],
++            lr=cfg.LEARNING_RATE,
++            momentum=cfg.MOMENTUM,
++            weight_decay=cfg.WEIGHT_DECAY,
++            nesterov=True)
++        logging.info('[GDRNetGMax] global max-pool head active (grid=1)')
++
+ class GREEN(Algorithm):
+     def __init__(self, num_classes, cfg):
+         super(GREEN, self).__init__(num_classes, cfg)
+@@ -464,6 +970,794 @@ class DRGen(Algorithm):
+     
+     def renew_model(self, log_path):
+         self.algorithm.renew_model(log_path)
+-    
++
+     def predict(self, x):
+-        return self.swad_algorithm.predict(x)
+\ No newline at end of file
++        return self.swad_algorithm.predict(x)
++
++class AdaINSwap(ERM):
++    """ERM with in-batch AdaIN style replacement on one early layer.
++
++    The loss is plain cross-entropy; everything happens inside the backbone
++    (modeling/adain.py, attached by model_manager.attach_adain). Only the
++    warmup gate and the domain handoff live here.
++    """
++    def update(self, minibatch):
++        # the backbone only sees x, so hand the batch's domain ids to the AdaIN
++        # module directly; it restricts each sample's style donor to a different
++        # domain. Set every batch, so a stale one can never be reused.
++        self.network.adain.domain = minibatch[3]
++        return super(AdaINSwap, self).update(minibatch)
++
++    def update_epoch(self, epoch):
++        self.epoch = epoch
++        # main.py calls this after epoch `epoch` has finished, so the gate first
++        # opens at the end of epoch WARMUP: epochs 1..WARMUP are plain ERM and
++        # style exchange runs for the rest
++        was_active = self.network.adain.active
++        self.network.adain.active = epoch >= self.cfg.ADAIN.WARMUP
++        if self.network.adain.active and not was_active:
++            logging.info('epoch {}: {} style exchange ON'.format(
++                epoch, self.network.adain.__class__.__name__))
++        return epoch
++
++class AdaINBank(AdaINSwap):
++    """As AdaINSwap, but styles are drawn from a global EMA style bank."""
++    def update_epoch(self, epoch):
++        epoch = super(AdaINBank, self).update_epoch(epoch)
++        if epoch % self.cfg.VAL_EPOCH == 0:
++            logging.info(self.network.adain.bank_summary())
++        return epoch
++
++class AdaptCJ(ERM):
++    """ERM with per-sample ColorJitter whose strength alpha adapts to loss.
++
++    Three modes selected by cfg.ADAPTCJ.MODE, sharing every other line of code:
++
++      frozen  alpha == 0.5 always -- the control. Equals ColorJitter(0.3 x4),
++              i.e. the uniform baseline, but through this GPU code path and
++              without RandomGrayscale, so it isolates adaptivity from the
++              implementation change.
++      domain  alpha_d from each domain's mean loss (EMA momentum cfg.ADAPTCJ.EMA)
++      sample  alpha_i from each sample's own loss
++
++    The jitter runs here rather than in the dataloader because its strength
++    depends on a loss the CPU workers cannot see; get_transform_adaptcj
++    therefore hands over unnormalized [0,1] tensors and normalization happens
++    below, after the jitter. Same arrangement GDRNet uses for post_aug2.
++    """
++    def __init__(self, num_classes, cfg):
++        super(AdaptCJ, self).__init__(num_classes, cfg)
++        self.ctrl = AlphaController(
++            num_samples=cfg.ADAPTCJ.NUM_SAMPLES,
++            num_domains=len(cfg.DATASET.SOURCE_DOMAINS),
++            mode=cfg.ADAPTCJ.MODE,
++            warmup=cfg.ADAPTCJ.WARMUP,
++            ema=cfg.ADAPTCJ.EMA,
++            scale=cfg.ADAPTCJ.SCALE,
++            hue_max=cfg.ADAPTCJ.HUE_MAX)
++        self.normalize = Normalize()
++        # epochs are 1-based in main.py and update_epoch fires *after* the
++        # epoch's batches, so track the epoch being trained separately
++        self.train_epoch = 1
++        logging.info('AdaptCJ mode={} scale={} warmup={} ema={} '
++                     'bank={} domains={}'.format(
++                         cfg.ADAPTCJ.MODE, cfg.ADAPTCJ.SCALE, cfg.ADAPTCJ.WARMUP,
++                         cfg.ADAPTCJ.EMA, cfg.ADAPTCJ.NUM_SAMPLES,
++                         list(cfg.DATASET.SOURCE_DOMAINS)))
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        idx = self.img_index
++
++        alpha = self.ctrl.alpha(idx, domain, self.train_epoch)
++        image, clamped = batch_color_jitter(
++            image, alpha, scale=self.cfg.ADAPTCJ.SCALE,
++            hue_max=self.cfg.ADAPTCJ.HUE_MAX)
++        self.ctrl.note_clamped(clamped)
++        image = self.normalize(image)
++
++        self.optimizer.zero_grad()
++        output = self.classifier(self.network(image))
++        # per-sample loss feeds the bank; its mean is exactly ERM's loss, so the
++        # gradient is unchanged
++        loss_i = F.cross_entropy(output, label, reduction='none')
++        loss = loss_i.mean()
++
++        loss.backward()
++        self.optimizer.step()
++
++        self.ctrl.observe(idx, loss_i, domain)
++        return {'loss': loss}
++
++    def update_epoch(self, epoch):
++        self.epoch = epoch
++        self.train_epoch = epoch + 1
++        if epoch % self.cfg.VAL_EPOCH == 0:
++            # read this before reading AUC: if alpha saturated or never moved,
++            # the run says nothing about adaptivity whatever it scored
++            log_summary(self.ctrl, list(self.cfg.DATASET.SOURCE_DOMAINS))
++        return epoch
++
++    def save_model(self, log_path):
++        super(AdaptCJ, self).save_model(log_path)
++        # the loss bank and alpha_d are the experiment's readout, not just
++        # optimizer state -- keep them next to the weights
++        torch.save(self.ctrl.state_dict(), os.path.join(log_path, 'adaptcj.pth'))
++
++class MetaCJ(ERM):
++    """ERM whose ColorJitter strength is a learned [num_domains, 3] parameter.
++
++    One training run, two things learned at once: the network by SGD as usual,
++    and alpha by a leave-one-source-domain-out bilevel step. Each iteration:
++
++      1. split the batch -- one source domain becomes a pseudo target, the
++         other four the pseudo sources
++      2. real update: jitter the pseudo sources with their own alpha and take
++         the ordinary SGD step (same optimizer, momentum and lr as every
++         baseline, so the network's training rule is unchanged)
++      3. meta update: repeat the pseudo-source forward, take a *virtual* SGD
++         step that keeps its graph, score the pseudo target unaugmented under
++         those virtual weights, and push alpha down that gradient
++
++    Step 3's whole point is that alpha never touches the outer loss directly --
++    only through the virtual weights -- so `create_graph=True` is load bearing.
++    Measured cost at BATCH_SIZE 16 on an A6000: 2.66 GiB peak vs ERM's 1.43, so
++    the batch size stays equal to the baselines.
++
++    The virtual step is deliberately plain SGD at cfg.METACJ.INNER_LR rather
++    than a copy of self.optimizer: momentum and nesterov would drag the whole
++    optimizer state into the differentiated graph for no gain, and the meta
++    gradient only needs the *direction* an update takes.
++
++    cfg.METACJ.LEARN False makes this the fixed-alpha control: identical code
++    path, identical balanced sampler, alpha pinned at cfg.METACJ.INIT. The
++    difference between that arm and `nohue` is the sampler's effect; the
++    difference between it and this one is alpha's.
++    """
++    def __init__(self, num_classes, cfg):
++        super(MetaCJ, self).__init__(num_classes, cfg)
++        self.num_domains = len(cfg.DATASET.SOURCE_DOMAINS)
++        self.meta = MetaAlpha(
++            num_domains=self.num_domains,
++            init=cfg.METACJ.INIT,
++            lr=cfg.METACJ.LR,
++            lo=cfg.METACJ.MIN,
++            hi=cfg.METACJ.MAX,
++            domain_names=list(cfg.DATASET.SOURCE_DOMAINS))
++        self.normalize = Normalize()
++        # epochs are 1-based in main.py and update_epoch fires *after* the
++        # epoch's batches, so track the epoch being trained separately
++        self.train_epoch = 1
++        logging.info('MetaCJ learn={} init={} lr_alpha={} inner_lr={} '
++                     'warmup={} clamp=[{},{}] domains={}'.format(
++                         cfg.METACJ.LEARN, cfg.METACJ.INIT, cfg.METACJ.LR,
++                         cfg.METACJ.INNER_LR, cfg.METACJ.WARMUP,
++                         cfg.METACJ.MIN, cfg.METACJ.MAX,
++                         list(cfg.DATASET.SOURCE_DOMAINS)))
++
++    def _forward(self, image, params=None):
++        """Forward through network+classifier, optionally with virtual weights."""
++        if params is None:
++            return self.classifier(self.network(image))
++        net_p = {k[len('network.'):]: v for k, v in params.items()
++                 if k.startswith('network.')}
++        clf_p = {k[len('classifier.'):]: v for k, v in params.items()
++                 if k.startswith('classifier.')}
++        feat = torch.func.functional_call(self.network, net_p, (image,))
++        return torch.func.functional_call(self.classifier, clf_p, (feat,))
++
++    def _split(self, domain):
++        """Pick a pseudo target among the domains actually present.
++
++        The balanced sampler guarantees all five, but the choice is made from
++        what is present rather than from range(num_domains) so the algorithm
++        stays correct if the sampler is ever off.
++        """
++        present = torch.unique(domain)
++        if present.numel() < 2:
++            return None, None, None
++        pick = present[torch.randint(present.numel(), (1,))].item()
++        trg = domain == pick
++        return ~trg, trg, pick
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        src_m, trg_m, pick = self._split(domain)
++
++        do_meta = (self.cfg.METACJ.LEARN
++                   and self.train_epoch > self.cfg.METACJ.WARMUP
++                   and src_m is not None
++                   and int(src_m.sum()) > 0 and int(trg_m.sum()) > 0)
++
++        if src_m is None:
++            # nothing to hold out: train on the whole batch, skip the meta step
++            self.meta.note_skip()
++            src_m = torch.ones_like(domain, dtype=torch.bool)
++            trg_m = torch.zeros_like(domain, dtype=torch.bool)
++        elif not do_meta:
++            self.meta.note_skip()
++        else:
++            self.meta.note_pseudo_target(pick)
++
++        # ---- meta step: alpha, via a virtual update of the network ----------
++        # runs before the real step so both see the same weights
++        if do_meta:
++            # The meta step costs two extra forward passes. In train mode each
++            # would push the BatchNorm running statistics, so this arm would
++            # accumulate them three times per iteration while the control arm
++            # does it once -- a difference in the network that has nothing to do
++            # with alpha. Freezing the BN momentum here keeps the two arms'
++            # normalization identical; the batch statistics used *within* these
++            # forwards are unaffected, so the meta gradient is unchanged.
++            bn_saved = [(m, m.momentum) for m in self.modules()
++                        if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
++            for m, _ in bn_saved:
++                m.momentum = 0.0
++            a_src = self.meta.per_sample(domain[src_m])
++            x_src = self.normalize(meta_color_jitter(image[src_m], a_src))
++            params = dict(self.named_parameters())
++            params = {k: v for k, v in params.items()
++                      if k.startswith('network.') or k.startswith('classifier.')}
++            keys = list(params.keys())
++            inner = F.cross_entropy(self._forward(x_src), label[src_m])
++            grads = torch.autograd.grad(inner, [params[k] for k in keys],
++                                        create_graph=True, allow_unused=True)
++            virtual = {k: (p if g is None
++                           else p - self.cfg.METACJ.INNER_LR * g)
++                       for k, p, g in zip(keys, [params[k] for k in keys], grads)}
++            # the pseudo target is scored WITHOUT augmentation: it stands in for
++            # the unseen domain, which is never augmented at test time either
++            outer = F.cross_entropy(
++                self._forward(self.normalize(image[trg_m]), virtual),
++                label[trg_m])
++            g_alpha = torch.autograd.grad(outer, self.meta.alpha,
++                                          allow_unused=True)[0]
++            if g_alpha is not None:
++                # accumulated, not applied: one batch's meta gradient is 94%
++                # noise (measured), so alpha moves once per epoch on the mean
++                self.meta.accumulate(g_alpha.detach())
++            else:
++                self.meta.note_skip()
++            del params, virtual, grads, inner, outer
++            for m, mom in bn_saved:
++                m.momentum = mom
++
++        # ---- real step: the network, on the WHOLE batch ---------------------
++        # The pseudo-source/target split governs the meta step only. Training
++        # the network on the pseudo sources alone would drop ~20% of every
++        # epoch's images relative to `nohue` and every other baseline, so both
++        # arms would lose to it for a reason unrelated to alpha -- and it would
++        # buy nothing, since across 100 epochs each source image is trained on
++        # anyway. The one-step holdout that the meta gradient needs is already
++        # provided by the virtual update, which never touches the real weights.
++        with torch.no_grad():
++            a_real = self.meta.per_sample(domain)
++        img = self.normalize(meta_color_jitter(image, a_real))
++
++        self.optimizer.zero_grad()
++        loss = F.cross_entropy(self._forward(img), label)
++        loss.backward()
++        self.optimizer.step()
++
++        return {'loss': loss}
++
++    def update_epoch(self, epoch):
++        self.epoch = epoch
++        self.train_epoch = epoch + 1
++        # the epoch's meta gradients are applied here, as one step on their
++        # mean, before the trajectory records the resulting alpha
++        self.meta.flush()
++        self.meta.end_epoch()
++        if epoch % self.cfg.VAL_EPOCH == 0:
++            # read this before reading AUC: an alpha that never moved, or five
++            # domains that never separated, means the run did not test what it
++            # was built to test whatever it scored
++            log_meta_summary(self.meta)
++        self.meta.reset_counters()
++        return epoch
++
++    def save_model(self, log_path):
++        super(MetaCJ, self).save_model(log_path)
++        # alpha and its trajectory are the experiment's readout, not just
++        # optimizer state -- keep them next to the weights
++        torch.save(self.meta.state_dict(), os.path.join(log_path, 'metacj.pth'))
++
++
++class ClusterCJ(ERM):
++    """ERM whose ColorJitter half-widths are set by the image's colour cluster.
++
++    Same jitter code path as MetaCJ (three axes, no hue, per-sample widths), but
++    the width comes from a fixed lookup instead of a learned parameter: each
++    image belongs to one of k=5 KMeans clusters fit offline on the five source
++    domains' colour statistics, and each cluster's widths are that cluster's own
++    measured colour spread.
++
++    Nothing is learned here on purpose. MetaCJ established that the *learning*
++    was not the weak part -- alpha moved, cleanly, and still landed somewhere
++    different in every run, because the thing it was conditioned on (the domain)
++    does not group the colour. This arm changes only the conditioning variable
++    and holds the strengths fixed at values the statistics already specify. If a
++    static per-cluster rule does nothing, learning per-cluster would not either;
++    if it works, that is the result with no optimizer to argue about.
++
++    cfg.CLUSTERCJ.MODE:
++      cluster   per-image widths from its cluster
++      uniform   the size-weighted mean of those widths, for every image -- the
++                control. It matches `cluster`'s MEAN strength exactly, so the
++                only remaining difference is the conditioning. A 0.3 baseline
++                would not: every cluster's widths sit below the all-source
++                widths, and weaker augmentation on its own already helps 5 of 6
++                targets.
++    """
++    def __init__(self, num_classes, cfg):
++        super(ClusterCJ, self).__init__(num_classes, cfg)
++        self.normalize = Normalize()
++        self.assign = None       # built by main.py, which owns the dataset
++        self.counter = None
++        self.train_epoch = 1
++        logging.info('ClusterCJ mode={} npz={}'.format(
++            cfg.CLUSTERCJ.MODE, cfg.CLUSTERCJ.NPZ))
++
++    def attach(self, assignment):
++        self.assign = assignment
++        self.counter = ClusterCounter(assignment.widths.size(0))
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        if self.assign is None:
++            raise RuntimeError('ClusterCJ.attach() was never called; the '
++                               'cluster lookup needs the dataset path list')
++        idx = self.img_index
++
++        widths = self.assign.per_sample(idx)
++        image = self.normalize(meta_color_jitter(image, widths))
++
++        self.optimizer.zero_grad()
++        loss = F.cross_entropy(self.classifier(self.network(image)), label)
++        loss.backward()
++        self.optimizer.step()
++
++        self.counter.observe(self.assign.cluster_of(idx))
++        return {'loss': loss}
++
++    def update_epoch(self, epoch):
++        self.epoch = epoch
++        self.train_epoch = epoch + 1
++        if epoch % self.cfg.VAL_EPOCH == 0 and self.counter is not None:
++            # a run where one cluster swallows the batch is a uniform run under
++            # another name -- check this before reading the metric
++            logging.info(self.counter.summary())
++        if self.counter is not None:
++            self.counter.reset()
++        return epoch
++
++
++class PCOL(ERM):
++    """L1: ERM plus an ordinal supervised-contrastive term on the PREDICTION.
++
++    Every contrastive term tried in this project so far -- GDRNet's DahLoss,
++    AdaIN, MixStyle -- operates on the 2048-d GAP feature. This one operates on
++    softmax(classifier(feature)), a 5-d vector whose axes ARE the DR grades. The
++    point is not the dimensionality, it is that the grade is ORDINAL: in the
++    prediction space "grade 0 vs 4" and "grade 0 vs 1" are different distances,
++    and the loss can push the first harder. Feature-space SupCon cannot express
++    that -- to it both are just "not the same class".
++
++        loss = CE + alpha * pcol(softmax(logits), y, tau, lam)
++        pcol logit[i,j] = cos(p_i, p_j) / tau - lam * |y_i - y_j|
++
++    Why this arm exists at all: the colour direction is closed. Six targets of
++    hue ablation, adaptive strength, meta-learned strength and colour-cluster
++    conditioning all landed on the same place, and the frozen-ImageNet probe
++    said why -- the domains separate at 0.960 on generic features and only
++    0.492 (a majority-class artifact; IDRID recall 0.008) on colour statistics.
++    Colour is not where the domain gap lives. This changes the label geometry
++    instead of the input statistics.
++
++    The transform is nohue, set from the command line (--basic_cj 0.3 0.3 0.3 0
++    --basic_gray_p 0), because dropping hue is the one result that came out
++    6/6 sign-consistent; it belongs in the baseline, not in the comparison. The
++    baseline is therefore ERM_nohue, run for run.
++
++    alpha = 0 must reproduce ERM exactly, and lam = 0 must reduce to plain
++    SupCon on p; scripts/test_pcol.py asserts both, plus the thing that is easy
++    to get backwards -- that the gradient really does push far-grade pairs
++    harder than near-grade ones.
++    """
++
++    def __init__(self, num_classes, cfg):
++        super(PCOL, self).__init__(num_classes, cfg)
++        self.simlog = SimLogger(num_classes)
++        self.train_epoch = 1
++        logging.info('PCOL tau={} lambda={} alpha={} warmup={} sign={}'.format(
++            cfg.PCOL.TAU, cfg.PCOL.LAMBDA, cfg.PCOL.ALPHA, cfg.PCOL.WARMUP,
++            cfg.PCOL.SIGN))
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        output = self.classifier(self.network(image))
++        loss_ce = F.cross_entropy(output, label)
++
++        probs = F.softmax(output, dim=1)
++        # warm start: the contrastive term is meaningless while the prediction
++        # is still near-uniform, and it would dominate CE at exactly the point
++        # CE is doing the useful work
++        active = self.train_epoch > self.cfg.PCOL.WARMUP
++        if active and self.cfg.PCOL.ALPHA > 0:
++            loss_pc, stats = pcol_loss(probs, label,
++                                       self.cfg.PCOL.TAU, self.cfg.PCOL.LAMBDA,
++                                       self.cfg.PCOL.SIGN)
++            loss = loss_ce + self.cfg.PCOL.ALPHA * loss_pc
++        else:
++            loss_pc, stats = torch.zeros((), device=output.device), {'no_pos': 0}
++            loss = loss_ce
++
++        loss.backward()
++        self.optimizer.step()
++
++        # logged every epoch, active or not: the warm-start epochs are the only
++        # place we get to see how saturated the similarity is BEFORE the loss
++        # starts shaping it
++        self.simlog.observe(probs, label, stats.get('no_pos', 0))
++        return {'loss': loss, 'ce': loss_ce, 'pcol': loss_pc}
++
++    def update_epoch(self, epoch):
++        self.epoch = epoch
++        self.train_epoch = epoch + 1
++        if epoch % self.cfg.VAL_EPOCH == 0:
++            # read this BEFORE the AUC. The converged nohue checkpoints already
++            # have 43-59% of same-grade pairs above cos 0.99, so the live
++            # question is when in training that sets in: an arm whose sim_pos
++            # is pinned at 1 from epoch 20 was optimizing a constant for 80
++            # epochs, whatever it finally scored.
++            log_pcol_summary(self.simlog, self.cfg.PCOL.TAU,
++                             self.cfg.PCOL.LAMBDA, self.cfg.PCOL.ALPHA,
++                             epoch, epoch >= self.cfg.PCOL.WARMUP)
++        self.simlog.reset()
++        return epoch
++
++
++class SoftCE(PCOL):
++    """ERM whose CE target is an ORDINAL soft distribution instead of one-hot.
++
++    Answers the failure PCOL diagnosed rather than the one it was built for.
++    PCOL's 18 runs established that the prediction-space cosine collapses from
++    0.80/0.38/0.17 at epoch 10 to 0.99/0.011/0.004 at epoch 100 on all six
++    targets, and that lambda over a 4x range does not move it. An ordinal term
++    written on top of that space has nothing to hold, because by epoch 100 the
++    space no longer encodes the order.
++
++    One-hot CE is what asks for the collapse: its only zero-loss prediction is
++    a simplex vertex, and at a vertex every cross-grade cosine is 0. So this
++    changes the target, not the loss on top of it.
++
++        loss = -sum_k t_k log p_k        t_k proportional to exp(-|k-y| / T)
++
++    Forward direction (equivalently KL(t || p)), deliberately: reverse KL(p||t)
++    is mode-seeking and charges a collapsed prediction only -log t_y, a finite
++    constant, so it permits the very thing this is meant to forbid. Forward KL
++    charges infinity for p_k -> 0 where t_k > 0.
++
++    Inherits PCOL, so the contrastive term is still reachable, but the sweep
++    runs at PCOL.ALPHA = 0 -- pure soft-target CE. One change at a time: if the
++    target fix works, PCOL on top of a non-collapsed space is a later question,
++    and stacking them now would confound the two.
++
++    SOFTCE.MODE = 'uniform' is the CONTROL arm, not a competitor. It softens by
++    the same peak mass with the off-diagonal mass spread evenly, so it carries
++    no ordinal information. exp winning where uniform does not is the only
++    evidence that ORDER -- rather than softening as such -- is what helped.
++    """
++
++    def __init__(self, num_classes, cfg):
++        super(SoftCE, self).__init__(num_classes, cfg)
++        self.targets = build_targets(num_classes, cfg.SOFTCE.MODE,
++                                     cfg.SOFTCE.PARAM).cuda()
++        geo = target_geometry(num_classes, cfg.SOFTCE.MODE, cfg.SOFTCE.PARAM)
++        logging.info('SoftCE mode={} param={} pcol_alpha={}'.format(
++            cfg.SOFTCE.MODE, cfg.SOFTCE.PARAM, cfg.PCOL.ALPHA))
++        if cfg.WNEG.ALPHA > 0:
++            # loud: a run with this silently on would look like plain SoftCE
++            # in the table, and the baseline arm depends on that name meaning
++            # alpha = 0.
++            logging.info('WNEG weighted-negative ordinal term ENABLED '
++                         'alpha={} warmup={}'.format(cfg.WNEG.ALPHA,
++                                                     cfg.WNEG.WARMUP))
++        logging.info('SoftCE target row: [{}]'.format(', '.join(
++            '{:.4f}'.format(v) for v in self.targets[0].tolist())))
++        # the geometry this run is asking the predictions to hold. Compare it
++        # against the [pcol] mean-cos-by-|dy| line at epoch 100: that is the
++        # whole hypothesis, stated up front and measured at the end.
++        logging.info('SoftCE target cos by |dy|: [{}]'.format(', '.join(
++            '{:.4f}'.format(v) for v in geo)))
++        # per-epoch WNEG stats, drained in update_epoch. A list rather than a
++        # running mean so the count is visible: an epoch whose batches were
++        # mostly single-grade would report a meaningless average otherwise.
++        self._wneg_acc = []
++
++    def update_epoch(self, epoch):
++        """PCOL's trace, plus the one number that says whether WNEG is live.
++
++        `wdis` is the |dy|-weighted mean cross-grade DISSIMILARITY -- exactly
++        the quantity the term maximizes. Read it before the AUC:
++
++          - flat across epochs        the term is inert; alpha is too small, or
++                                      the space is collapsed and no alpha helps
++                                      (that is what killed PCOL's L1)
++          - rises then saturates at 1 the predictions are fully spread and the
++                                      term has stopped doing anything since
++          - rises steadily            the term is working; now the metric means
++                                      something
++
++        sim_pos is logged alongside because a rising wdis with sim_pos falling
++        would mean the loss is tearing same-grade pairs apart too -- it has no
++        attractive half, so nothing in it forbids that.
++        """
++        if epoch % self.cfg.VAL_EPOCH == 0 and self.cfg.WNEG.ALPHA > 0:
++            live = [d for d in self._wneg_acc if d]
++            if not live:
++                logging.info('[wneg] epoch {} alpha={} INACTIVE (warmup {})'
++                             .format(epoch, self.cfg.WNEG.ALPHA,
++                                     self.cfg.WNEG.WARMUP))
++            else:
++                n = len(live)
++                mean = lambda k: sum(d[k] for d in live) / n
++                logging.info(
++                    '[wneg] epoch {} alpha={} batches={} wdis={:.4f} '
++                    'sim_pos={:.4f} sim_neg={:.4f} dropped_anchors={}'.format(
++                        epoch, self.cfg.WNEG.ALPHA, n, mean('wdis'),
++                        mean('sim_pos'), mean('sim_neg'),
++                        sum(d['no_pair'] for d in live)))
++        self._wneg_acc = []
++        return super(SoftCE, self).update_epoch(epoch)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        output = self.classifier(self.network(image))
++        loss_ce = soft_ce(output, label, self.targets)
++
++        probs = F.softmax(output, dim=1)
++        active = self.train_epoch > self.cfg.PCOL.WARMUP
++        if active and self.cfg.PCOL.ALPHA > 0:
++            loss_pc, stats = pcol_loss(probs, label, self.cfg.PCOL.TAU,
++                                       self.cfg.PCOL.LAMBDA, self.cfg.PCOL.SIGN)
++            loss = loss_ce + self.cfg.PCOL.ALPHA * loss_pc
++        else:
++            loss_pc, stats = torch.zeros((), device=output.device), {'no_pos': 0}
++            loss = loss_ce
++
++        # WNEG (L2). Additive and gated on ALPHA > 0, so ALPHA = 0 reproduces
++        # the SoftCE runs already on disk bit-for-bit -- they are this sweep's
++        # baseline arm and must not be re-run.
++        if self.train_epoch > self.cfg.WNEG.WARMUP and self.cfg.WNEG.ALPHA > 0:
++            loss_wn, wstats = wneg_loss(probs, label)
++            loss = loss + self.cfg.WNEG.ALPHA * loss_wn
++        else:
++            loss_wn = torch.zeros((), device=output.device)
++            wstats = {}
++        self._wneg_acc.append(wstats)
++
++        loss.backward()
++        self.optimizer.step()
++
++        self.simlog.observe(probs, label, stats.get('no_pos', 0))
++        return {'loss': loss, 'ce': loss_ce, 'pcol': loss_pc, 'wneg': loss_wn}
++
++
++# ---------------------------------------------------------------------------
++# NDCL's L_con on the one-hot bases
++# ---------------------------------------------------------------------------
++
++class _NdclMixin:
++    """Adds alpha * L_con to whatever loss the base algorithm produced.
++
++    Kept as a mixin so ERM and GDRNet share one implementation of the term,
++    the logging, and the warmup gate, and so neither base class is edited.
++    A run with NDCL.ALPHA = 0 never builds the term at all.
++
++    WHY THIS RUNS ON ONE-HOT AND WNEG DID NOT
++
++    WNEG lost 1/6 on SoftCE. The algebra (verified to 2.4e-07 in
++    scripts/test_ndcl.py) says NDCL == WNEG_uniform + log(Z), and Z sums
++    (1 - s) over A(i) = I \ {i}, POSITIVES INCLUDED. Minimizing the loss
++    drives Z down, and (1 - s_pos) down is positives pulled TOGETHER. One
++    measured gradient step: sim_pos +0.0009 under NDCL, -0.0007 under WNEG.
++    WNEG gave same-class pairs w = |dy| = 0, exactly zero gradient, and its
++    sim_pos fell 0.985 -> 0.80 by epoch 30 at alpha = 0.8.
++
++    That attraction is also the reason this is worth trying on a one-hot
++    base at all. PCOL died because one-hot CE collapses the prediction space
++    (cos at |dy|=1: 0.38 at ep10 -> 0.011 at ep100) and no lambda moved it --
++    but PCOL had nothing resisting the collapse. This does. Whether the
++    resistance is strong enough is the experiment, so `z` is logged every
++    epoch: z -> 0 IS the collapse, and if it goes there the metric below is
++    uninterpretable no matter what it says.
++    """
++
++    def _ndcl_init(self, cfg):
++        self._ndcl_acc = []
++        self.train_epoch = 1
++        if cfg.NDCL.ALPHA > 0:
++            # loud, because a run with this silently on would be
++            # indistinguishable from the plain base in the results table
++            logging.info('NDCL L_con ENABLED alpha={} warmup={} '
++                         '(prediction space, non-ordinal, attracts positives '
++                         'via the A(i) denominator)'.format(
++                             cfg.NDCL.ALPHA, cfg.NDCL.WARMUP))
++
++    def _ndcl_term(self, output, label, base=None):
++        """(loss_term, stats). Zero tensor before warmup or at alpha = 0.
++
++        `base` is the loss L_con is being added to. It is recorded so the
++        epoch log carries `share` = alpha*L_con / (base + alpha*L_con), the
++        one number that says how much of the objective this term actually
++        is. alpha was picked from offline gradient measurements; this is the
++        check that those transferred to the real run, and it is why the
++        table below can distinguish "wrong alpha" from "loss does nothing".
++        """
++        if self.train_epoch > self.cfg.NDCL.WARMUP and self.cfg.NDCL.ALPHA > 0:
++            probs = F.softmax(output, dim=1)
++            loss_nd, stats = ndcl_loss(probs, label)
++            stats['lcon'] = float(loss_nd.detach())
++            if base is not None:
++                stats['base'] = float(base.detach())
++            self._ndcl_acc.append(stats)
++            return self.cfg.NDCL.ALPHA * loss_nd, loss_nd
++        self._ndcl_acc.append({})
++        return 0.0, torch.zeros((), device=output.device)
++
++    def _ndcl_log(self, epoch):
++        """One line per validation epoch. Read this BEFORE any metric."""
++        acc = [d for d in self._ndcl_acc if d]
++        if not acc:
++            logging.info('[ndcl] epoch {} alpha={} INACTIVE (warmup {})'.format(
++                epoch, self.cfg.NDCL.ALPHA, self.cfg.NDCL.WARMUP))
++        else:
++            def m(k):
++                v = [d[k] for d in acc if k in d and d[k] == d[k]]
++                return sum(v) / len(v) if v else float('nan')
++            a = self.cfg.NDCL.ALPHA
++            lcon, base = m('lcon'), m('base')
++            share = a * lcon / (base + a * lcon) if base == base else float('nan')
++            logging.info(
++                '[ndcl] epoch {} alpha={} batches={} z={:.4f} '
++                'sim_pos={:.4f} sim_neg={:.4f} lcon={:.4f} base={:.4f} '
++                'share={:.4f} dropped_anchors={}'.format(
++                    epoch, a, len(acc), m('z'),
++                    m('sim_pos'), m('sim_neg'), lcon, base, share,
++                    sum(d.get('no_neg', 0) for d in acc)))
++        self._ndcl_acc = []
++
++
++class ERMNdcl(_NdclMixin, ERM):
++    """ERM + alpha * L_con. NDCL.ALPHA = 0 is ERM bit-for-bit."""
++
++    def __init__(self, num_classes, cfg):
++        super(ERMNdcl, self).__init__(num_classes, cfg)
++        self._ndcl_init(cfg)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        features = self.network(image)
++        output = self.classifier(features)
++        loss_ce = F.cross_entropy(output, label)
++        term, loss_nd = self._ndcl_term(output, label, base=loss_ce)
++        loss = loss_ce + term
++
++        loss.backward()
++        self.optimizer.step()
++        return {'loss': loss, 'ce': loss_ce, 'ndcl': loss_nd}
++
++    def update_epoch(self, epoch):
++        self._ndcl_log(epoch)
++        self.train_epoch = epoch + 1
++        return super(ERMNdcl, self).update_epoch(epoch)
++
++
++class GDRNetNdcl(_NdclMixin, GDRNet):
++    """GDRNet + alpha * L_con, added to DahLoss's output.
++
++    The term goes on `output_new`, the single head DahLoss already takes its
++    supervised loss from, so FundusAug, the two-forward structure, the
++    unsupervised contrastive term, the class/domain reweighting and the
++    alpha schedule are all untouched. NDCL.ALPHA = 0 is GDRNet bit-for-bit.
++
++    Note the term is NOT scaled by DahLoss's (1 - alpha): it is an addition
++    to the total objective, not a replacement for part of the supervised
++    half. At epoch 1 DahLoss weights loss_sup by 0, but NDCL.WARMUP = 10
++    keeps L_con off until well past that anyway.
++    """
++
++    def __init__(self, num_classes, cfg):
++        super(GDRNetNdcl, self).__init__(num_classes, cfg)
++        self._ndcl_init(cfg)
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        image_new, image_ori = self.img_process(image, mask, self.fundusAug)
++        features_ori = self.network(image_ori)
++        features_new = self.network(image_new)
++        output_new = self.classifier(features_new)
++
++        loss, loss_dict_iter = self.criterion(
++            [output_new], [features_ori, features_new], label, domain)
++        term, loss_nd = self._ndcl_term(output_new, label, base=loss)
++        loss = loss + term
++
++        loss.backward()
++        self.optimizer.step()
++
++        loss_dict_iter['ndcl'] = float(loss_nd)
++        return loss_dict_iter
++
++    def update_epoch(self, epoch):
++        self._ndcl_log(epoch)
++        self.train_epoch = epoch + 1
++        return super(GDRNetNdcl, self).update_epoch(epoch)
++
++
++class SoftCoralGDRNet(CoralGDRNet):
++    """CoralGDRNet with soft cumulative probability targets from an anchor model."""
++    def __init__(self, num_classes, cfg):
++        super().__init__(num_classes, cfg)
++        self._load_soft_labels(cfg)
++
++    def _load_soft_labels(self, cfg):
++        import pickle
++        pkl_path = os.path.join(cfg.DATASET.ROOT, 'soft_cumprobs.pkl')
++        with open(pkl_path, 'rb') as f:
++            soft_map = pickle.load(f)
++
++        split_dir = os.path.join(cfg.DATASET.ROOT, 'splits')
++        ordered_probs = []
++        for domain in cfg.DATASET.SOURCE_DOMAINS:
++            split_file = os.path.join(split_dir, f'{domain}_train.txt')
++            with open(split_file) as f:
++                for line in f:
++                    fname = line.strip().split()[0]
++                    ordered_probs.append(soft_map[fname])
++
++        self.soft_targets = torch.tensor(
++            np.stack(ordered_probs), dtype=torch.float32).cuda()
++        logging.info(f'SoftCoralGDRNet: loaded {len(ordered_probs)} soft targets')
++
++    def update(self, minibatch):
++        image, mask, label, domain = minibatch
++        self.optimizer.zero_grad()
++
++        image_new, image_ori = self.img_process(image, mask, self.fundusAug)
++        features_ori = self.network(image_ori)
++        features_new = self.network(image_new)
++        cum_logits = self.classifier(features_new)
++
++        levels = self.soft_targets[self.img_index]
++        loss_sup = F.binary_cross_entropy_with_logits(
++            cum_logits, levels, reduction='none').mean(dim=1)
++
++        domain_weight, class_weight = self.criterion.get_weights(label, domain)
++        if self.criterion.use_weights:
++            loss_sup = (torch.mean(loss_sup * class_weight * domain_weight)
++                        / (torch.mean(domain_weight) * torch.mean(class_weight)))
++        else:
++            loss_sup = torch.mean(loss_sup)
++
++        features_multi = torch.stack([features_ori, features_new], dim=1)
++        features_multi = F.normalize(features_multi, p=2, dim=2)
++        loss_unsup = torch.mean(self.criterion.UnsupLoss(features_multi))
++
++        alpha = self.criterion.alpha
++        loss = (1 - alpha) * loss_sup + alpha * loss_unsup / self.criterion.scaling_factor
++
++        loss.backward()
++        self.optimizer.step()
++
++        return {'loss': loss.item(), 'loss_sup': loss_sup.item(),
++                'loss_unsup': loss_unsup.item()}
+diff --git a/configs/defaults.py b/configs/defaults.py
+index ab7211d..205c0f0 100644
+--- a/configs/defaults.py
++++ b/configs/defaults.py
+@@ -11,6 +11,9 @@ _C.VERBOSE = True
+ _C.DROP_LAST = False
+ _C.DROP_OUT = 0.0
+ _C.LOG_STEP = 5
++# Write model weights? Off by default -- weights cost ~190 MB per run and the
++# reported metric comes from the log, not the checkpoint. Set by --save_ckpt.
++_C.SAVE_CKPT = False
+ 
+ ###########################
+ # Base
+@@ -47,6 +50,33 @@ _C.TRANSFORM.COLORJITTER_C = 1
+ _C.TRANSFORM.COLORJITTER_S = 1
+ _C.TRANSFORM.COLORJITTER_H = 0.05
+ 
++# get_transform (the non-FundusAug path: ERM, AdaIN*, and every DG baseline)
++# hardcodes ColorJitter(0.3,0.3,0.3,0.3) + RandomGrayscale on top of the crop
++# and flip. Those already randomize the early-layer channel statistics that
++# AdaIN then restyles, so they compete with it. False drops both and leaves the
++# geometric augmentation alone. Deliberately absent from GDRBench.yaml: the
++# yaml merges after the CLI args and would win.
++_C.TRANSFORM.BASIC_PHOTOMETRIC = True
++
++# Which photometric axes the basic path may use, and how hard.
++#
++# Measured on all 11,357 train+crossval images inside the FOV mask
++# (scripts/colorstats.py): the six domains' mean hues span 0.0607..0.0789, a
++# range of 0.018, while ColorJitter(hue=0.3) injects a perturbation with std
++# 0.173 -- 244x the entire between-domain gap. Brightness is 3.7x. Simulating
++# the jitter shows it *increases* source-target W1 distance on every one of the
++# six targets, so the photometric augmentation cannot be aligning domains; the
++# working hypothesis is now that it destroys colour information the model would
++# otherwise lean on, which happens to help FGADR and hurt the other five.
++#
++# These knobs isolate the axes. BASIC_CJ is (brightness, contrast, saturation,
++# hue) and BASIC_GRAY_P is RandomGrayscale's probability, so the historical
++# setting is (0.3,0.3,0.3,0.3) with p=0.1 -- reproduced exactly when
++# BASIC_PHOTOMETRIC is True and these are left at their defaults.
++# Deliberately absent from GDRBench.yaml, which merges after the CLI args.
++_C.TRANSFORM.BASIC_CJ = [0.3, 0.3, 0.3, 0.3]
++_C.TRANSFORM.BASIC_GRAY_P = 0.1
++
+ ###########################
+ # Dataset
+ ###########################
+@@ -63,6 +93,78 @@ _C.GDRNET = CN()
+ _C.GDRNET.BETA = 0.5
+ _C.GDRNET.TEMPERATURE = 0.1
+ _C.GDRNET.SCALING_FACTOR = 4.
++# Ordinal soft target for DahLoss's supervised term. "none" keeps the original
++# nn.CrossEntropyLoss object on its original path, so every existing GDRNet
++# number stays reproducible. Deliberately NOT in configs/datasets/GDRBench.yaml:
++# that file merges AFTER the CLI args and would silently override them.
++_C.GDRNET.SOFT_MODE = "none"
++_C.GDRNET.SOFT_PARAM = 0.7
++# Class/domain reweighting inside DahLoss's supervised term. True is the
++# published GDRNet. False is an ablation: it is the one GDRNet component that
++# is not orthogonal to an ordinal soft target, both being label-dependent
++# reweightings of the same per-sample CE.
++_C.GDRNET.USE_WEIGHTS = True
++
++###########################
++# AdaIN style manipulation (AdaINSwap / AdaINBank)
++# Kept out of the dataset yamls on purpose: setup_cfg merges the yaml AFTER the
++# command-line args, so a key present there would override --adain_*.
++_C.ADAIN = CN()
++_C.ADAIN.LAYER = "layer1"   # layer1 | layer2 | layer3
++_C.ADAIN.WARMUP = 30        # epochs of plain ERM before style exchange starts
++_C.ADAIN.P = 1.0            # probability of exchanging, per batch
++_C.ADAIN.EMA = 0.99         # AdaINBank only: style-bank momentum
++_C.ADAIN.EPS = 1e-6
++
++###########################
++# AdaptCJ: per-sample ColorJitter with a loss-adaptive strength alpha.
++# ColorJitter(SCALE*a, SCALE*a, SCALE*a, min(SCALE*a, HUE_MAX)); a = 0.5 is the
++# uniform (0.3,0.3,0.3,0.3) baseline. Out of the dataset yamls for the same
++# reason as ADAIN: setup_cfg merges the yaml AFTER the CLI args.
++_C.ADAPTCJ = CN()
++_C.ADAPTCJ.MODE = "frozen"     # frozen | domain | sample
++_C.ADAPTCJ.SCALE = 0.6         # b/c/s/hue half-width at alpha = 1
++_C.ADAPTCJ.HUE_MAX = 0.5       # torchvision raises above this
++_C.ADAPTCJ.WARMUP = 10         # epochs at alpha = 0.5 before adaptation starts
++_C.ADAPTCJ.EMA = 0.9           # momentum for the loss bank and for alpha_d
++_C.ADAPTCJ.NUM_SAMPLES = 0     # filled in by main.py from the train split size
++
++###########################
++# MetaCJ: per-domain ColorJitter strength learned by a leave-one-source-out
++# bilevel step, inside the single training run. alpha is [num_source_domains, 3]
++# (brightness, contrast, saturation); hue is excluded because dropping it beat
++# the original transform on 6/6 targets and its between-domain gap is 200-470x
++# smaller than CJ(0.3) injects. INIT 0.3 == the winning `nohue` arm, so the
++# fixed-alpha control is exactly that setting run through this code path.
++# Out of the dataset yamls for the same reason as ADAIN/ADAPTCJ: setup_cfg
++# merges the yaml AFTER the CLI args and would silently win.
++_C.METACJ = CN()
++_C.METACJ.LEARN = True        # False = fixed-alpha control arm
++_C.METACJ.INIT = 0.3          # initial half-width on all three axes
++# SGD+momentum 0.9 on the EPOCH-MEAN meta gradient, so ~70 steps per run, not
++# ~34,000. The per-batch gradient was measured at 6.5% signal / 93.5% noise
++# (600 steps, alpha frozen), which no lr can fix under a per-batch update.
++# Because SGD's step is proportional to the gradient, lr sets only the SIZE of
++# the trajectory -- the 6.1:1 signal-to-random-walk ratio is lr-invariant. So lr
++# is chosen to be visible without pinning alpha at a clamp. Measured on GPU,
++# drift per epoch is exactly linear in lr (3 epochs, real loader):
++#   lr=1   0.0002/ep -> ~0.02 over 70 epochs, too small to read
++#   lr=5   0.0015/ep -> ~0.10, a third of the 0.3 init, clear of both bounds
++#   lr=15  0.0044/ep -> ~0.31, risks saturating [0, 0.6]
++_C.METACJ.LR = 5.0
++_C.METACJ.MIN = 0.0           # clamp, per step
++_C.METACJ.MAX = 0.6
++# 10, not 30: alpha now takes one step per EPOCH, so warmup spends steps rather
++# than batches. 30 would leave 70 of them for the whole run.
++_C.METACJ.WARMUP = 10
++_C.METACJ.INNER_LR = 1e-3     # virtual sgd step size; matches LEARNING_RATE
++_C.METACJ.BALANCED_SAMPLER = False   # every source domain in every batch
++
++###########################
++# GDRNetQuad (L1)
++###########################
++# how the four quadrant votes are aggregated: 'mean' or 'max'
++_C.QUAD_AGGREGATE = "mean"
+ 
+ ###########################
+ # Fishr
+@@ -80,3 +182,146 @@ _C.DRGEN = CN()
+ _C.DRGEN.N_CONVERGENCE = 0
+ _C.DRGEN.N_TOLERANCE = 0
+ _C.DRGEN.TOLERANCE_RATIO = 0.
++
++###########################
++# ClusterCJ: ColorJitter half-widths conditioned on an image's own colour
++# cluster instead of on its domain label. k=5 KMeans over (luma_mean, luma_std,
++# chroma_mean), standardized, fit on the five SOURCE domains only, written by
++# scripts/make_colorclusters.py. Measured: colour clusters cut within-group
++# colour spread to 57% of total vs the domain label's 86%, are only weakly
++# aligned with the domains (ARI 0.14), and are 5x less entangled with the DR
++# grade than domains are (NMI 0.019 vs 0.096).
++# Out of the dataset yamls for the same reason as ADAIN/ADAPTCJ/METACJ:
++# setup_cfg merges the yaml AFTER the CLI args and would silently win.
++_C.CLUSTERCJ = CN()
++# cluster = per-image widths from its cluster
++# uniform = the size-weighted mean of those widths for every image. This is the
++#   control, NOT a 0.3 run: every cluster's widths come out below the
++#   all-source widths, so a 0.3 comparison would confound conditioning with a
++#   plain reduction in strength.
++_C.CLUSTERCJ.MODE = "cluster"
++# path to the per-target assignment file; {} is filled with the target domain
++_C.CLUSTERCJ.NPZ = "results/domain_color/clusters_target{}.npz"
++
++# ---------------------------------------------------------------------------
++# PCOL (L1): ordinal supervised contrastive loss on the 5-d prediction vector.
++# Out of the dataset yamls for the same reason as ADAIN/ADAPTCJ/METACJ/
++# CLUSTERCJ: setup_cfg merges the yaml AFTER the CLI args and would silently
++# win, so a key placed there would override every --pcol_* flag without a word.
++_C.PCOL = CN()
++# tau divides the cosine similarity. NOT the 0.1 of the 128-d SupCon papers:
++# measured on the six converged nohue checkpoints, the prediction-space cosine
++# is bimodal, not spread -- p10 is 0.006-0.037, p50 is 0.933-0.999, and the
++# p10-p90 spread is exactly 1.0000 on all six targets. So sim/tau spans 1/tau,
++# and tau=0.1 would amplify an already-binary split by 10x while tau=1.0 leaves
++# the row softmax nearly flat. 0.3 sits between the two failure modes.
++_C.PCOL.TAU = 0.3
++# strength of the ordinal penalty -lam*|y_i - y_j|. Swept over {0.8, 1.6, 3.3},
++# i.e. the bottom/middle/top of the similarity term's span at tau=0.3 (= 3.33),
++# so the ordinal term goes from clearly weaker to clearly stronger than it.
++_C.PCOL.LAMBDA = 1.6
++_C.PCOL.ALPHA = 0.1           # weight of the whole term against CE
++# epochs of pure CE first. The contrastive term shapes a prediction that does
++# not exist yet at epoch 1, and would fight CE where CE is doing the work.
++_C.PCOL.WARMUP = 10
++# sign in front of lam*|dy| inside the exponent. -1 is the specified form.
++# Measured on the gradient (scripts/test_pcol.py): -1 concentrates the
++# contrastive pull on ADJACENT grades and RELAXES distant pairs -- the opposite
++# of the "push far pairs harder" reading the formula was written under. It is
++# still a sensible objective here (c1 is where this model fails, not 0-vs-4),
++# and it is what L1 sweeps. +1 is the push-far-apart variant, left as a flag
++# for after L1, not swept alongside it.
++_C.PCOL.SIGN = -1.0
++
++# WNEG (PCOL's L2): weighted-negative ordinal loss on the same 5-d prediction
++# vector. Same yaml-merge caveat as every block above.
++#
++#     L_i = -log( sum_{j!=i} (1-cos(p_i,p_j))*|y_i-y_j| / sum_{j!=i} |y_i-y_j| )
++#
++# It has no attractive term -- same-grade pairs carry weight 0 -- so on its own
++# it is minimized by a uniform prediction. It is therefore only ever added to
++# SoftCE, never to one-hot CE, which is also why L1 died: see
++# DGDR/modeling/wneg.py.
++_C.WNEG = CN()
++# weight against the soft-CE term. 0 disables the term entirely and reproduces
++# plain SoftCE bit-for-bit, which is what the baseline arm relies on.
++_C.WNEG.ALPHA = 0.0
++# epochs of pure soft-CE first, before the contrastive term switches on. Matches
++# PCOL.WARMUP: the term shapes a prediction that does not exist yet at epoch 1.
++_C.WNEG.WARMUP = 10
++
++# NDCL's L_con (arXiv 2601.21999 Eq. 1) on the 5-d prediction vector, run on
++# the ONE-HOT bases (ERM, GDRNet) rather than on SoftCE.
++#
++#   L_con = -log{ (1/|N(i)|) sum_{n in N(i)}(1-s) / sum_{a in A(i)}(1-s) }
++#   A(i) = I \ {i}  -- POSITIVES INCLUDED, which is where the attraction
++#   comes from. Verified: NDCL == WNEG_uniform + log(Z), and one gradient
++#   step moves sim_pos +0.0009 here vs -0.0007 under WNEG. Opposite sign on
++#   positives; that is the whole reason this arm exists after WNEG lost 1/6.
++#
++# NOT ordinal -- every negative is pushed equally regardless of grade gap.
++# Asserted by scripts/test_ndcl.py (grade-permutation invariance).
++#
++# Lives here and NOT in configs/datasets/GDRBench.yaml: that file merges
++# AFTER the CLI args and would silently override --ndcl_alpha.
++_C.NDCL = CN()
++# 0 reproduces the base algorithm bit-for-bit -- the term is never built,
++# verified with cuDNN deterministic: ERM vs ERMNdcl max |dparam| = 0.000e+00
++# over 5 steps (GDRNet's own run-to-run floor is 2.8e-3 because FundusAug's
++# GPU randomness is not seed-controlled; the NDCL diff sits below it).
++#
++# ALPHA IS CALIBRATED, NOT GUESSED. Measured on the real model and real data
++# (12 epochs of real training with the term off), gradient norm over the full
++# trainable parameter set, ratio = ||grad L_con|| / ||grad L_base||:
++#
++#   ERM     0.53 0.60 0.63 0.46 0.39 0.35 0.41 0.44 0.43 0.39 0.46 0.39
++#           (epochs 1..12) -- mean 0.42 over ep8-12, the warmup boundary.
++#           alpha 0.05 -> 2.1% of the update, alpha 0.2 -> 7.8%.
++#
++#   GDRNet  NOT one number. DahLoss weights loss_sup by (1 - epoch/100), so
++#           the base gradient is weakest right after warmup and grows to the
++#           end: ratio 6.8 / 9.2 / 8.7 / 12.4 at epochs 1..4. A constant
++#           alpha is therefore STRONGEST at epoch 11 and weakest at epoch
++#           100 -- the reverse of the usual concern. See the run script.
++#
++# THE SWEEP THEREFORE USES DIFFERENT LEVELS PER BASE, matched on measured
++# share rather than on the nominal number:
++#
++#     base      alpha    share of the update at warmup / at ep100
++#     ERM       0.05      2.1% / 2.1%
++#     ERM       0.20      7.8% / 7.8%
++#     GDRNet    0.01      4.9% / 0.7%
++#     GDRNet    0.04     17.1% / 2.9%
++#
++# ERM's pair brackets the paper's own best (~1e-1); GDRNet's is that pair
++# divided by ~5, its measured ratio relative to ERM. Running GDRNet at 0.2
++# would have put L_con at 50.7% of the update right after warmup -- four
++# times what the same number does on ERM, and past the strength that killed
++# WNEG (its alpha=0.8 lost 0/3, sim_pos 0.985 -> 0.80 by ep30). GDRNet's
++# share still DECAYS through training where ERM's is flat; no constant alpha
++# can fix that, so the levels are matched at the peak, which is where WNEG's
++# damage happened.
++# Do NOT calibrate from the logged `share`: L_con carries a near-constant
++# floor of log(B-1) = 2.708 at B = 16 that contributes nothing to the
++# gradient, so share reads ~0.5 where the gradient share is ~0.1.
++_C.NDCL.ALPHA = 0.0
++# Same rationale as PCOL/WNEG warmup: the term shapes a prediction that does
++# not exist yet at epoch 1.
++_C.NDCL.WARMUP = 10
++
++# SoftCE: ordinal soft targets for the CE term. Out of the dataset yamls for
++# the same reason as every block above -- setup_cfg merges the yaml AFTER the
++# CLI args and would silently override --softce_*.
++_C.SOFTCE = CN()
++# exp     t_k ~ exp(-|k-y| / PARAM); PARAM = T
++# gauss   t_k ~ exp(-(k-y)^2 / 2 PARAM^2); PARAM = sigma
++# uniform label smoothing with eps = PARAM -- the CONTROL. Same softening, no
++#         ordinal information, so it separates "order helped" from "softening
++#         helped". Match it by PEAK MASS (softtarget.matched_uniform_eps), not
++#         by parameter value.
++# none    one-hot; reduces exactly to F.cross_entropy
++_C.SOFTCE.MODE = "exp"
++# T = 0.7 puts the target cosines at 0.45/0.16/0.05 by |dy|, which is the
++# gradation this model actually had at epoch 10 before one-hot CE flattened it
++# to 0.011/0.004. Swept over 0.5 / 0.7 / 1.0.
++_C.SOFTCE.PARAM = 0.7
+diff --git a/dataset/data_manager.py b/dataset/data_manager.py
+index 22f7cda..61c879b 100644
+--- a/dataset/data_manager.py
++++ b/dataset/data_manager.py
+@@ -1,10 +1,23 @@
+ from .GDRBench import GDRBench
+ from . import fundusaug as FundusAug
++from .balanced_sampler import DomainBalancedBatchSampler
+ from torchvision import transforms
+ from torch.utils.data import DataLoader
+ 
+ def get_dataset(cfg):
+-    if cfg.ALGORITHM != 'GDRNet':
++    # GDRNetQuad shares GDRNet's FundusAug pipeline; only its head differs.
++    # MetaCJ and ClusterCJ share AdaptCJ's transform: the jitter is applied on
++    # the GPU, so the loader must hand over unnormalized [0,1] tensors.
++    if cfg.ALGORITHM in ('AdaptCJ', 'MetaCJ', 'ClusterCJ'):
++        train_ts, test_ts, tra_fundus = get_transform_adaptcj(cfg)
++    elif cfg.ALGORITHM not in ('GDRNet', 'GDRNetQuad', 'GDRNetGMax',
++                               'GDRNetSoft', 'GDRNetNdcl', 'CoralGDRNet', 'SoftCoralGDRNet', 'CornGDRNet', 'CornBW'):
++        # GDRNetSoft and GDRNetNdcl MUST be in this tuple. Each changes only
++        # the loss -- DahLoss's target, or an added L_con term -- so each needs
++        # GDRNet's FundusAug pipeline; falling through
++        # to get_transform would silently hand them the ERM transform instead
++        # and the run would not be "GDRNet plus one change" at all -- it would
++        # differ in the augmentation too, with nothing in the log to say so.
+         train_ts, test_ts, tra_fundus = get_transform(cfg)
+     else:
+         train_ts, test_ts, tra_fundus = get_pre_FundusAug(cfg)
+@@ -15,7 +28,17 @@ def get_dataset(cfg):
+ 
+     train_dataset = GDRBench(root = cfg.DATASET.ROOT, source_domains= cfg.DATASET.SOURCE_DOMAINS, target_domains = cfg.DATASET.TARGET_DOMAINS, \
+                                 mode = 'train', trans_basic=train_ts, trans_mask=tra_fundus)
+-    train_loader = DataLoader(train_dataset, batch_size = batch_size, shuffle=True, num_workers=num_worker, drop_last=drop_last, pin_memory=True)
++    if cfg.METACJ.BALANCED_SAMPLER:
++        # MetaCJ holds one source domain out of every batch as a pseudo target,
++        # and under plain shuffling ~half of all batches lack a domain entirely
++        # (see dataset/balanced_sampler.py for the measured rates).
++        sampler = DomainBalancedBatchSampler(
++            train_dataset.domain, batch_size,
++            num_domains=len(cfg.DATASET.SOURCE_DOMAINS), seed=cfg.SEED)
++        train_loader = DataLoader(train_dataset, batch_sampler=sampler,
++                                  num_workers=num_worker, pin_memory=True)
++    else:
++        train_loader = DataLoader(train_dataset, batch_size = batch_size, shuffle=True, num_workers=num_worker, drop_last=drop_last, pin_memory=True)
+ 
+     val_dataset = GDRBench(root = cfg.DATASET.ROOT, source_domains= cfg.DATASET.SOURCE_DOMAINS, target_domains = cfg.DATASET.TARGET_DOMAINS, \
+                                 mode = 'val', trans_basic=test_ts)
+@@ -34,15 +57,31 @@ def get_transform(cfg):
+     size = 256
+     re_size = 224
+     normalize = get_normalize()
+-    tra_train = transforms.Compose([
++
++    train_ops = [
+         transforms.RandomResizedCrop(re_size, scale=(0.7, 1.0)),
+         transforms.RandomHorizontalFlip(),
+-        transforms.ColorJitter(0.3, 0.3, 0.3, 0.3),
+-        transforms.RandomGrayscale(),
+-        transforms.ToTensor(),
+-        normalize,
+-    ])
+-    
++    ]
++    # photometric half of the pipeline: on by default (the original GDRBench
++    # behaviour), off for the AdaIN ablation, where it randomizes the very
++    # channel statistics AdaIN is meant to supply
++    if cfg.TRANSFORM.BASIC_PHOTOMETRIC:
++        # BASIC_CJ / BASIC_GRAY_P default to (0.3,0.3,0.3,0.3) and 0.1, i.e.
++        # exactly the original hardcoded pair. They exist so single axes can be
++        # switched off: colour statistics show CJ's hue perturbation is 244x the
++        # entire between-domain hue range, so "which axis actually matters" is
++        # answerable only by dropping them one at a time. A zero disables that
++        # axis inside torchvision (it stores None and skips the op), and p=0
++        # makes RandomGrayscale the identity -- both verified.
++        b, c, s, h = cfg.TRANSFORM.BASIC_CJ
++        if any((b, c, s, h)):
++            train_ops.append(transforms.ColorJitter(b, c, s, h))
++        if cfg.TRANSFORM.BASIC_GRAY_P > 0:
++            train_ops.append(
++                transforms.RandomGrayscale(p=cfg.TRANSFORM.BASIC_GRAY_P))
++    train_ops += [transforms.ToTensor(), normalize]
++    tra_train = transforms.Compose(train_ops)
++
+     tra_test = transforms.Compose([
+         transforms.Resize((re_size, re_size)),
+         transforms.ToTensor(),
+@@ -56,6 +95,40 @@ def get_transform(cfg):
+     return tra_train, tra_test, tra_mask
+ 
+ 
++def get_transform_adaptcj(cfg):
++    """Train transform for AdaptCJ: geometry only, and no normalize.
++
++    The colour augmentation cannot live here. Its strength depends on the
++    per-sample loss, which only exists after a forward pass, while the
++    dataloader's 4 workers run several batches ahead on the CPU. So the jitter
++    moves to the GPU inside AdaptCJ.update(), and normalization moves with it --
++    the jitter has to see [0,1] pixels, exactly as PIL ColorJitter does.
++
++    Same split GDRNet already uses (get_pre_FundusAug omits normalize, post_aug2
++    applies it in update()). RandomGrayscale is dropped outright.
++
++    Val/test are untouched, so they stay normalized on the CPU as usual.
++    """
++    re_size = 224
++    tra_train = transforms.Compose([
++        transforms.RandomResizedCrop(re_size, scale=(0.7, 1.0)),
++        transforms.RandomHorizontalFlip(),
++        transforms.ToTensor(),
++    ])
++
++    tra_test = transforms.Compose([
++        transforms.Resize((re_size, re_size)),
++        transforms.ToTensor(),
++        get_normalize()
++    ])
++
++    tra_mask = transforms.Compose([
++        transforms.Resize(re_size),
++        transforms.ToTensor()])
++
++    return tra_train, tra_test, tra_mask
++
++
+ # FundusAug contains ["RandomCrop", "RandomHorizontalFlip", "RandomVerticalFlip", "ColorJitter", "Sharpness", "Halo", "Hole", "Spot", "Blur"],
+ # these operations are splited into pre_FundusAug and post_FundusAug
+ 
+diff --git a/main.py b/main.py
+index 0e13106..0b66ceb 100644
+--- a/main.py
++++ b/main.py
+@@ -1,5 +1,6 @@
+ import algorithms
+ import os
++from modeling.clustercj import ClusterAssignment
+ from utils.validate import *
+ from utils.args import *
+ from utils.misc import *
+@@ -10,13 +11,26 @@ if __name__ == "__main__":
+ 
+     args = get_args()
+     cfg = setup_cfg(args)
+-    log_path = os.path.join('./result/fundusaug', cfg.OUTPUT_PATH)
++    # --output is used verbatim so run scripts control where results land
++    log_path = cfg.OUTPUT_PATH
+        
+     # init
+     train_loader, val_loader, test_loader, dataset_size = get_dataset(cfg)
++    # AdaptCJ's loss bank is one float per training image, so it can only be
++    # sized once the split has been read
++    cfg.ADAPTCJ.NUM_SAMPLES = dataset_size[0]
+     writer = init_log(args, cfg, log_path, len(train_loader), dataset_size)
+     algorithm_class = algorithms.get_algorithm_class(cfg.ALGORITHM)
+     algorithm = algorithm_class(cfg.DATASET.NUM_CLASSES, cfg)
++    # ClusterCJ looks its widths up by image PATH, so it needs the train split's
++    # own path list -- the clustering was fit offline and stores no indices.
++    # Done here rather than inside the algorithm because the dataset is what
++    # owns those paths, and a mismatch must fail now, not silently mislabel.
++    if cfg.ALGORITHM == 'ClusterCJ':
++        ds = train_loader.dataset
++        npz = cfg.CLUSTERCJ.NPZ.format(cfg.DATASET.TARGET_DOMAINS[0])
++        algorithm.attach(ClusterAssignment(
++            npz, ds.data, mode=cfg.CLUSTERCJ.MODE, dataset_dir=ds.dataset_dir))
+     algorithm.cuda()
+     
+     # train
+@@ -27,9 +41,15 @@ if __name__ == "__main__":
+         
+         epoch = i + 1
+         loss_avg = LossCounter()
++        # the domain-balanced batch sampler reshuffles per epoch from this seed
++        if hasattr(train_loader.batch_sampler, 'set_epoch'):
++            train_loader.batch_sampler.set_epoch(epoch)
+         for image, mask, label, domain, img_index in train_loader:
+ 
+             algorithm.train()
++            # handed over as an attribute, not a fifth minibatch element: six
++            # update() implementations unpack minibatch into exactly four names
++            algorithm.img_index = img_index.cuda().long()
+             minibatch = [image.cuda(), mask.cuda(), label.cuda().long(), domain.cuda().long()]
+             loss_dict_iter = algorithm.update(minibatch)   
+             loss_avg.update(loss_dict_iter['loss'])
+@@ -43,9 +63,26 @@ if __name__ == "__main__":
+             val_auc, test_auc = algorithm.validate(val_loader, test_loader, writer)
+             if val_auc > best_performance and epoch > cfg.EPOCHS * 0.3:
+                 best_performance = val_auc
+-                algorithm.save_model(log_path)
+-    
+-    algorithm.renew_model(log_path)
+-    _, test_auc = algorithm.validate(val_loader, test_loader, writer)
++                # tracked either way so the log still records where the
++                # best-val epoch fell; only the write is optional
++                if cfg.SAVE_CKPT:
++                    algorithm.save_model(log_path)
++
++    if cfg.SAVE_CKPT:
++        # Also keep the final-epoch weights. Selection by source-val AUC is
++        # nearly flat late in training, so which checkpoint wins is decided by
++        # noise; the last-epoch model is the selection-free reference and
++        # post-hoc work (calibration, prior estimation) needs its weights, not
++        # just its log lines.
++        last_path = os.path.join(log_path, 'last')
++        os.makedirs(last_path, exist_ok=True)
++        algorithm.save_model(last_path)
++
++        # The trailing 'epoch: 110' line. It reloads the best-val checkpoint,
++        # so it cannot run without one -- and team convention ignores that line
++        # anyway, the reported metric being the last-epoch one already written
++        # above. Weights off therefore costs nothing that is read.
++        algorithm.renew_model(log_path)
++        _, test_auc = algorithm.validate(val_loader, test_loader, writer)
+     os.mknod(os.path.join(log_path, 'done'))
+     writer.close()
+diff --git a/modeling/losses.py b/modeling/losses.py
+index a2dcabf..d43644a 100644
+--- a/modeling/losses.py
++++ b/modeling/losses.py
+@@ -7,9 +7,13 @@ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ 
++from .softtarget import build_targets, soft_ce
++
+ # Our loss function
+ class DahLoss(nn.Module):
+-    def __init__(self, max_iteration, training_domains, beta = 0.8, scaling_factor = 4, alpha = 1, temperature = 0.07) -> None:
++    def __init__(self, max_iteration, training_domains, beta = 0.8, scaling_factor = 4, alpha = 1, temperature = 0.07,
++                 soft_mode = 'none', soft_param = 0.7, num_classes = 5,
++                 use_weights = True) -> None:
+         super(DahLoss, self).__init__()
+         self.max_iteration = max_iteration
+         self.training_domains = training_domains
+@@ -38,6 +42,33 @@ class DahLoss(nn.Module):
+         self.UnsupLoss = SupConLoss(temperature = self.temperature, reduction='none')
+         self.SupLoss = nn.CrossEntropyLoss(reduction='none')
+ 
++        # ORDINAL SOFT TARGET, off by default.
++        #
++        # soft_mode='none' keeps nn.CrossEntropyLoss on the exact path it has
++        # always taken, so every existing GDRNet number stays reproducible --
++        # the supervised term is not merely equivalent, it is the same object.
++        # Anything else swaps in soft_ce against a [K, K] target matrix.
++        #
++        # reduction MUST stay per-sample here. The line below this one
++        # multiplies the CE by class_weight * domain_weight before averaging,
++        # which is GDRNet's entire answer to the label and domain imbalance;
++        # reducing inside the loss would drop that weighting silently.
++        self.soft_mode = soft_mode
++        self.soft_targets = None
++        if soft_mode != 'none':
++            self.soft_targets = build_targets(num_classes, soft_mode,
++                                              soft_param).cuda()
++
++        # CLASS/DOMAIN REWEIGHTING, on by default (the GDRNet original).
++        #
++        # Turning it off is an ABLATION, not an improvement: it is the one
++        # part of GDRNet that is NOT orthogonal to an ordinal soft target.
++        # Both are functions of the label that redistribute the same
++        # per-sample CE, so they occupy the same seat, and the soft target
++        # gained nothing when stacked on the full model. This switch asks
++        # whether the reweighting is what was in the way.
++        self.use_weights = use_weights
++
+     def get_domain_label_prob(self):
+         source_domain_num_list = torch.Tensor([self.domain_num_dict[domain] for domain in self.training_domains])
+         source_domain_num = torch.sum(source_domain_num_list)
+@@ -77,13 +108,27 @@ class DahLoss(nn.Module):
+         loss_sup = 0
+ 
+         for op_item in output:
+-            loss_sup += self.SupLoss(op_item, labels)            
++            if self.soft_targets is None:
++                loss_sup += self.SupLoss(op_item, labels)
++            else:
++                loss_sup += soft_ce(op_item, labels, self.soft_targets,
++                                    reduction='none')
+ 
+         features_multi = torch.stack([features_ori, features_new], dim = 1)
+         features_multi = F.normalize(features_multi, p=2, dim=2)      
+         
+         loss_unsup = torch.mean(self.UnsupLoss(features_multi))
+-        loss_sup = torch.mean(loss_sup * class_weight * domain_weight) / (torch.mean(domain_weight) * torch.mean(class_weight))
++        if self.use_weights:
++            loss_sup = torch.mean(loss_sup * class_weight * domain_weight) / (torch.mean(domain_weight) * torch.mean(class_weight))
++        else:
++            # Plain mean. Note the weighted branch divides by
++            # mean(domain_weight)*mean(class_weight), which normalizes the
++            # weighted mean back to roughly the scale of the unweighted one --
++            # so dropping the weights changes WHICH samples dominate, not how
++            # large loss_sup is against loss_unsup. The alpha schedule that
++            # mixes the two therefore still sees a comparable magnitude, and
++            # this stays an ablation of the reweighting alone.
++            loss_sup = torch.mean(loss_sup)
+ 
+         loss = (1 - self.alpha) * loss_sup + self.alpha * loss_unsup / self.scaling_factor
+ 
+diff --git a/modeling/model_manager.py b/modeling/model_manager.py
+index 4dddd0b..6e1a4ad 100644
+--- a/modeling/model_manager.py
++++ b/modeling/model_manager.py
+@@ -1,11 +1,25 @@
+ 
+ from .resnet import resnet18, resnet50, resnet101
+ from .nets import *
++from .adain import AdaINSwap, AdaINBank, LAYER_CHANNELS
+ import torch
+ 
++ADAIN_ALGORITHMS = ('AdaINSwap', 'AdaINBank')
++
+ def get_net(cfg):
+-    if cfg.ALGORITHM == 'ERM' or cfg.ALGORITHM == 'GDRNet':
++    if cfg.ALGORITHM in ('ERM', 'CoralDG', 'SoftCoralDG', 'CoralGDRNet', 'SoftCoralGDRNet', 'GDRNet', 'GDRNetSoft', 'AdaptCJ', 'MetaCJ',
++                        'ClusterCJ', 'PCOL', 'SoftCE', 'ERMNdcl', 'GDRNetNdcl', 'CornGDRNet', 'CornERM', 'CornBW'):
++        # AdaptCJ, MetaCJ and ClusterCJ are plain ERM plus a GPU-side
++        # augmentation in update(); PCOL, SoftCE and the two *Ndcl variants add
++        # only a loss term on the classifier output. In every case the backbone
++        # is untouched
++        net = get_backbone(cfg)
++    elif cfg.ALGORITHM in ADAIN_ALGORITHMS:
+         net = get_backbone(cfg)
++        attach_adain(net, cfg)
++    elif cfg.ALGORITHM == 'GDRNetQuad' or cfg.ALGORITHM == 'GDRNetGMax':
++        # exposes layer4 maps for the quadrant head while keeping the GAP vector
++        net = QuadrantNet(cfg)
+     elif cfg.ALGORITHM == 'GREEN':
+         net = SoftLabelGCN(cfg)
+     elif cfg.ALGORITHM == 'CABNet':
+@@ -31,5 +45,39 @@ def get_backbone(cfg):
+         raise ValueError('Wrong type')
+     return model
+ 
++def _out_channels(stage):
++    """Channel count emitted by a ResNet stage, read off its last BatchNorm."""
++    for m in reversed(list(stage.modules())):
++        if isinstance(m, torch.nn.BatchNorm2d):
++            return m.num_features
++    raise ValueError('no BatchNorm2d found in stage {}'.format(stage))
++
++def attach_adain(net, cfg):
++    """Insert the AdaIN module after construction.
++
++    resnet50(**kwargs) discards its kwargs, so the module cannot be passed into
++    ResNet.__init__. Attaching here also keeps it clear of _init_params() and
++    of the strict=False pretrained load, neither of which should touch it.
++    """
++    layer = cfg.ADAIN.LAYER
++    if layer not in LAYER_CHANNELS:
++        raise ValueError('ADAIN.LAYER must be one of {}, got {}'.format(
++            sorted(LAYER_CHANNELS), layer))
++
++    if cfg.ALGORITHM == 'AdaINSwap':
++        module = AdaINSwap(p=cfg.ADAIN.P, eps=cfg.ADAIN.EPS)
++    else:
++        # read the width off the block rather than assuming Bottleneck, so
++        # resnet18's BasicBlock stages get the right buffer size
++        channels = _out_channels(getattr(net, layer))
++        module = AdaINBank(channels, p=cfg.ADAIN.P,
++                           eps=cfg.ADAIN.EPS, ema=cfg.ADAIN.EMA)
++
++    net.adain = module
++    net.adain_layers = [layer]
++    print('Insert {} after {} (warmup {} epochs)'.format(
++        module.__class__.__name__, layer, cfg.ADAIN.WARMUP))
++    return net
++
+ def get_classifier(out_feature_size, cfg):
+     return torch.nn.Linear(out_feature_size, cfg.DATASET.NUM_CLASSES)
+\ No newline at end of file
+diff --git a/modeling/nets.py b/modeling/nets.py
+index 2af3960..20f43b8 100644
+--- a/modeling/nets.py
++++ b/modeling/nets.py
+@@ -723,4 +723,91 @@ class AveragedModel(Module):
+     def clone(self):
+         clone = copy.deepcopy(self.module)
+         clone.optimizer = clone.new_optimizer(clone.network.parameters())
+-        return clone
+\ No newline at end of file
++        return clone
++
++# ---------------------------------------------------------------------------
++# L1: quadrant max-pool + shared head
++# ---------------------------------------------------------------------------
++
++class QuadrantHead(nn.Module):
++    """Replace GAP with a 2x2 max-pool and a quadrant-shared classifier.
++
++    GAP averages the 7x7 layer4 grid into one vector, which dilutes a lesion
++    that fires in only a few cells. Here each quadrant keeps its own per-channel
++    max response, the SAME fc scores every quadrant, and the four grade votes
++    are averaged.
++
++    The fc is shared across quadrants on purpose: parameter count is identical
++    to the GAP baseline (in_features -> num_classes), so any delta is
++    attributable to spatial structure rather than to added capacity.
++
++    Note on the 7x7 grid (224 input): adaptive_max_pool2d(2) splits 7 into
++    [0:4] and [3:7], so the middle row/column is shared by both quadrants
++    rather than being a clean 4-way partition.
++
++    With grid=1 this is plain global max-pool -> fc, which is the control arm
++    for deciding whether the spatial split contributes anything beyond swapping
++    average pooling for max pooling.
++    """
++
++    def __init__(self, in_features, num_classes, aggregate='mean', grid=2):
++        super(QuadrantHead, self).__init__()
++        assert aggregate in ('mean', 'max')
++        assert grid >= 1
++        self.in_features = in_features
++        self.num_classes = num_classes
++        self.aggregate = aggregate
++        # grid=2 is the quadrant head; grid=1 degenerates to global max-pool
++        # (one cell, so the aggregation step is a no-op) and isolates
++        # "max vs avg" from "spatial split" as separate variables.
++        self.grid = grid
++        self.fc = nn.Linear(in_features, num_classes)
++
++    def forward(self, feature_map, return_quadrants=False):
++        # feature_map: [B, C, H, W]
++        B, C = feature_map.size(0), feature_map.size(1)
++        g = self.grid
++        n = g * g
++        q = F.adaptive_max_pool2d(feature_map, g)          # [B, C, g, g]
++        q = q.view(B, C, n).permute(0, 2, 1).contiguous()  # [B, n, C]
++        logits_q = self.fc(q)                              # [B, n, num_classes]
++        if self.aggregate == 'mean':
++            # mean mirrors the 4-2-1 rule's "how many quadrants are involved":
++            # max would collapse to "any quadrant at all" and blur c2 vs c3.
++            logits = logits_q.mean(dim=1)
++        else:
++            logits = logits_q.max(dim=1)[0]
++        if return_quadrants:
++            return logits, logits_q
++        return logits
++
++
++class QuadrantNet(nn.Module):
++    """Backbone wrapper exposing both the layer4 map and the GAP vector.
++
++    GDRNet's DahLoss contrasts GAP features; keeping that vector untouched
++    means the L1 change is confined to the classification path.
++    """
++
++    def __init__(self, cfg):
++        super(QuadrantNet, self).__init__()
++        self.backbone = eval(cfg.BACKBONE)(pretrained=True)
++        self._out_features = self.backbone._out_features
++        self.global_avgpool = nn.AdaptiveAvgPool2d(1)
++
++    def out_features(self):
++        if self.__dict__.get("_out_features") is None:
++            return None
++        return self._out_features
++
++    def forward(self, x):
++        """Return the GAP vector, so this stays a drop-in for the ERM path."""
++        f = self.backbone.featuremaps(x)
++        v = self.global_avgpool(f)
++        return v.view(v.size(0), -1)
++
++    def forward_map(self, x):
++        """Return (layer4 map, GAP vector) in a single backbone pass."""
++        f = self.backbone.featuremaps(x)
++        v = self.global_avgpool(f)
++        return f, v.view(v.size(0), -1)
+diff --git a/modeling/resnet.py b/modeling/resnet.py
+index 62c5117..f9b02a8 100644
+--- a/modeling/resnet.py
++++ b/modeling/resnet.py
+@@ -155,6 +155,12 @@ class ResNet(Backbone):
+             )
+         self.ms_layers = ms_layers
+ 
++        # AdaIN style manipulation, attached post-construction by
++        # model_manager.get_net (resnet50() drops **kwargs, so it cannot be
++        # passed in here). Empty list = inert, so ERM/GDRNet are unaffected.
++        self.adain = None
++        self.adain_layers = []
++
+         self._init_params()
+ 
+     def _make_layer(self, block, planes, blocks, stride=1):
+@@ -206,12 +212,18 @@ class ResNet(Backbone):
+         x = self.layer1(x)
+         if "layer1" in self.ms_layers:
+             x = self.mixstyle(x)
++        if "layer1" in self.adain_layers:
++            x = self.adain(x)
+         x = self.layer2(x)
+         if "layer2" in self.ms_layers:
+             x = self.mixstyle(x)
++        if "layer2" in self.adain_layers:
++            x = self.adain(x)
+         x = self.layer3(x)
+         if "layer3" in self.ms_layers:
+             x = self.mixstyle(x)
++        if "layer3" in self.adain_layers:
++            x = self.adain(x)
+         return self.layer4(x)
+ 
+     def forward(self, x):
+diff --git a/utils/args.py b/utils/args.py
+index aaa1d30..eecd377 100644
+--- a/utils/args.py
++++ b/utils/args.py
+@@ -17,6 +17,160 @@ def get_args():
+     parser.add_argument("--val_ep", type=int, default=10)
+     parser.add_argument("--output", type=str, default='test')
+     parser.add_argument("--override", action="store_true")
++    parser.add_argument("--quad_aggregate", type=str, default='mean',
++                        choices=['mean', 'max'],
++                        help="GDRNetQuad: how to aggregate the four quadrant votes")
++    parser.add_argument("--adain_layer", type=str, default='layer1',
++                        choices=['layer1', 'layer2', 'layer3'],
++                        help="AdaINSwap/AdaINBank: which early layer to restyle")
++    parser.add_argument("--adain_warmup", type=int, default=30,
++                        help="AdaINSwap/AdaINBank: epochs before style exchange starts")
++    parser.add_argument("--adain_p", type=float, default=1.0,
++                        help="AdaINSwap/AdaINBank: per-batch probability of exchanging")
++    parser.add_argument("--adain_ema", type=float, default=0.99,
++                        help="AdaINBank: style-bank EMA momentum")
++    parser.add_argument("--adaptcj_mode", type=str, default='frozen',
++                        choices=['frozen', 'domain', 'sample'],
++                        help="AdaptCJ: granularity of the adaptive CJ strength")
++    parser.add_argument("--adaptcj_scale", type=float, default=0.6,
++                        help="AdaptCJ: ColorJitter half-width at alpha = 1")
++    parser.add_argument("--adaptcj_warmup", type=int, default=10,
++                        help="AdaptCJ: epochs held at alpha = 0.5")
++    parser.add_argument("--adaptcj_ema", type=float, default=0.9,
++                        help="AdaptCJ: momentum for the loss bank and alpha_d")
++    parser.add_argument("--basic_cj", type=float, nargs=4,
++                        metavar=('B', 'C', 'S', 'H'), default=None,
++                        help="basic path ColorJitter (brightness contrast "
++                             "saturation hue); 0 disables that axis")
++    parser.add_argument("--basic_gray_p", type=float, default=None,
++                        help="basic path RandomGrayscale probability; "
++                             "0 disables, 1.0 forces greyscale on every image")
++    parser.add_argument("--metacj_learn", type=int, default=None,
++                        choices=[0, 1],
++                        help="MetaCJ: 1 learns alpha by the bilevel step, "
++                             "0 holds it at --metacj_init (control arm)")
++    parser.add_argument("--metacj_init", type=float, default=None,
++                        help="MetaCJ: initial CJ half-width, all three axes")
++    parser.add_argument("--metacj_lr", type=float, default=None,
++                        help="MetaCJ: Adam learning rate for alpha")
++    parser.add_argument("--metacj_warmup", type=int, default=None,
++                        help="MetaCJ: epochs at the initial alpha before the "
++                             "meta step turns on")
++    parser.add_argument("--metacj_inner_lr", type=float, default=None,
++                        help="MetaCJ: step size of the virtual inner update")
++    parser.add_argument("--clustercj_mode", type=str, default=None,
++                        choices=['cluster', 'uniform'],
++                        help="ClusterCJ: per-colour-cluster CJ widths, or the "
++                             "size-weighted mean of them for every image "
++                             "(the mean-strength-matched control)")
++    parser.add_argument("--clustercj_npz", type=str, default=None,
++                        help="ClusterCJ: per-target cluster file, {} filled "
++                             "with the target domain name")
++    parser.add_argument("--pcol_tau", type=float, default=None,
++                        help="PCOL: temperature on the prediction-space "
++                             "cosine. Measured default 0.3, not the 0.1 of "
++                             "128-d SupCon: the cosine here is bimodal, so "
++                             "sim/tau spans 1/tau")
++    parser.add_argument("--pcol_lambda", type=float, default=None,
++                        help="PCOL: weight of the ordinal penalty "
++                             "-lambda*|y_i - y_j| inside the exponent")
++    parser.add_argument("--wneg_alpha", type=float, default=None,
++                        help="SoftCE: weight of the weighted-negative ordinal "
++                             "term against the soft-CE loss. The term is "
++                             "-log of the |dy|-weighted mean cross-grade "
++                             "DISSIMILARITY, so it pushes far grades apart "
++                             "harder than near ones -- the direct correction "
++                             "of PCOL's inverted gradient. 0 (default) "
++                             "disables it and reproduces plain SoftCE "
++                             "bit-for-bit. Requires a soft target: the term "
++                             "has no attractive half and would collapse the "
++                             "prediction space under one-hot CE.")
++    parser.add_argument("--wneg_warmup", type=int, default=None,
++                        help="SoftCE: epochs of pure soft-CE before the "
++                             "weighted-negative term switches on (default 10).")
++    parser.add_argument("--ndcl_alpha", type=float, default=None,
++                        help="ERMNdcl/GDRNetNdcl: weight of NDCL's L_con "
++                             "(arXiv 2601.21999 Eq. 1) against the base loss. "
++                             "The term is -log of (mean negative "
++                             "dissimilarity / dissimilarity summed over the "
++                             "whole batch), and because that denominator "
++                             "ranges over POSITIVES too it both repels "
++                             "negatives and ATTRACTS same-class samples -- "
++                             "the property WNEG lacked. Not ordinal: every "
++                             "negative is pushed equally whatever the grade "
++                             "gap. 0 (default) reproduces the base algorithm "
++                             "bit-for-bit.")
++    parser.add_argument("--ndcl_warmup", type=int, default=None,
++                        help="ERMNdcl/GDRNetNdcl: epochs of pure base loss "
++                             "before L_con switches on (default 10).")
++    parser.add_argument("--pcol_alpha", type=float, default=None,
++                        help="PCOL: weight of the contrastive term against CE; "
++                             "0 reproduces ERM exactly")
++    parser.add_argument("--pcol_warmup", type=int, default=None,
++                        help="PCOL: epochs of pure CE before the term turns on")
++    parser.add_argument("--pcol_sign", type=float, default=None,
++                        choices=[-1.0, 1.0],
++                        help="PCOL: sign of lam*|dy| in the exponent. -1 (the "
++                             "specified form) concentrates the pull on "
++                             "adjacent grades; +1 pushes far grades apart")
++    parser.add_argument("--softce_mode", type=str, default=None,
++                        choices=['exp', 'expabs', 'gauss', 'uniform',
++                                 'matched', 'none'],
++                        help="SoftCE: ordinal soft target shape. 'expabs' is "
++                             "'exp' with an absorbing boundary: the mass of "
++                             "the phantom grades past each end is added to "
++                             "that end instead of being renormalized back "
++                             "inward, which otherwise inflates c3 on the y=4 "
++                             "row by 0.035 for no reason but where the scale "
++                             "was cut. 'matched' is "
++                             "the control -- exp(PARAM)'s peak mass per row "
++                             "with the remainder spread flat, i.e. the same "
++                             "softening with no grade order. 'uniform' is the "
++                             "older scalar-eps control (row 0 only, so it is "
++                             "sharper than exp mid-scale -- prefer 'matched'). "
++                             "'none' is one-hot and reduces to plain CE")
++    parser.add_argument("--softce_param", type=float, default=None,
++                        help="SoftCE: T (exp), sigma (gauss), eps (uniform), "
++                             "or the T being matched (matched)")
++    parser.add_argument("--gdrnet_soft_mode", type=str, default=None,
++                        choices=['exp', 'expabs', 'gauss', 'uniform',
++                                 'matched', 'none'],
++                        help="GDRNet: replace DahLoss's one-hot CE with this "
++                             "ordinal soft target. Same shapes as "
++                             "--softce_mode; 'none' keeps the original "
++                             "nn.CrossEntropyLoss object untouched. The "
++                             "per-sample shape is preserved either way, so "
++                             "GDRNet's class/domain reweighting still applies")
++    parser.add_argument("--gdrnet_soft_param", type=float, default=None,
++                        help="GDRNet: T / sigma / eps for --gdrnet_soft_mode")
++    parser.add_argument("--gdrnet_no_weights", action="store_true",
++                        help="GDRNet: drop the class and domain reweighting "
++                             "from DahLoss, making loss_sup a plain mean. An "
++                             "ABLATION of the published model, not a variant "
++                             "of it -- the reweighting is the one GDRNet part "
++                             "that competes with an ordinal soft target for "
++                             "the same per-sample CE. Everything orthogonal "
++                             "(FundusAug, the mask, the contrastive term, the "
++                             "GDRNet transform, the alpha schedule) stays on.")
++    parser.add_argument("--save_ckpt", action="store_true",
++                        help="write model weights (best-val at log_path, "
++                             "last-epoch at log_path/last). OFF by default: a "
++                             "run costs ~190 MB of weights against ~11 GB of "
++                             "logs for the whole project, and the reported "
++                             "metric is the last-epoch LOG line, which is "
++                             "written either way. Turn it on for runs whose "
++                             "weights a later analysis will actually load -- "
++                             "scripts/extract_features.py, "
++                             "fundusaug_coverage.py, jitter_selectivity.py and "
++                             "probe_simdist.py read last/best_model.pth, "
++                             "em_bcts.py reads the best-val pair. Without it "
++                             "the trailing 'epoch: 110' best-val re-evaluation "
++                             "is not produced either, since there is no "
++                             "checkpoint to reload -- no loss, as team "
++                             "convention ignores that line.")
++    parser.add_argument("--no_basic_photometric", action="store_true",
++                        help="drop ColorJitter + RandomGrayscale from the "
++                             "non-FundusAug train transform, keeping crop/flip")
+     return parser.parse_args()
+ 
+ def setup_cfg(args):
+@@ -34,8 +188,75 @@ def setup_cfg(args):
+     cfg.DATASET.TARGET_DOMAINS = args.target_domains
+     cfg.DATASET.NUM_CLASSES = args.num_classes
+ 
++    cfg.SAVE_CKPT = args.save_ckpt
+     cfg.VAL_EPOCH = args.val_ep
+-    
++    cfg.QUAD_AGGREGATE = args.quad_aggregate
++
++    cfg.ADAIN.LAYER = args.adain_layer
++    cfg.ADAIN.WARMUP = args.adain_warmup
++    cfg.ADAIN.P = args.adain_p
++    cfg.ADAIN.EMA = args.adain_ema
++
++    cfg.ADAPTCJ.MODE = args.adaptcj_mode
++    cfg.ADAPTCJ.SCALE = args.adaptcj_scale
++    cfg.ADAPTCJ.WARMUP = args.adaptcj_warmup
++    cfg.ADAPTCJ.EMA = args.adaptcj_ema
++
++    if args.metacj_learn is not None:
++        cfg.METACJ.LEARN = bool(args.metacj_learn)
++    if args.metacj_init is not None:
++        cfg.METACJ.INIT = args.metacj_init
++    if args.metacj_lr is not None:
++        cfg.METACJ.LR = args.metacj_lr
++    if args.metacj_warmup is not None:
++        cfg.METACJ.WARMUP = args.metacj_warmup
++    if args.metacj_inner_lr is not None:
++        cfg.METACJ.INNER_LR = args.metacj_inner_lr
++    # the balanced sampler exists for MetaCJ's pseudo-target split; leaving it
++    # on for other algorithms would silently change their training distribution
++    cfg.METACJ.BALANCED_SAMPLER = (args.algorithm == 'MetaCJ')
++
++    if args.clustercj_mode is not None:
++        cfg.CLUSTERCJ.MODE = args.clustercj_mode
++    if args.clustercj_npz is not None:
++        cfg.CLUSTERCJ.NPZ = args.clustercj_npz
++
++    if args.pcol_tau is not None:
++        cfg.PCOL.TAU = args.pcol_tau
++    if args.pcol_lambda is not None:
++        cfg.PCOL.LAMBDA = args.pcol_lambda
++    if args.wneg_alpha is not None:
++        cfg.WNEG.ALPHA = args.wneg_alpha
++    if args.wneg_warmup is not None:
++        cfg.WNEG.WARMUP = args.wneg_warmup
++    if args.ndcl_alpha is not None:
++        cfg.NDCL.ALPHA = args.ndcl_alpha
++    if args.ndcl_warmup is not None:
++        cfg.NDCL.WARMUP = args.ndcl_warmup
++    if args.pcol_alpha is not None:
++        cfg.PCOL.ALPHA = args.pcol_alpha
++    if args.pcol_warmup is not None:
++        cfg.PCOL.WARMUP = args.pcol_warmup
++    if args.pcol_sign is not None:
++        cfg.PCOL.SIGN = args.pcol_sign
++
++    if args.softce_mode is not None:
++        cfg.SOFTCE.MODE = args.softce_mode
++    if args.softce_param is not None:
++        cfg.SOFTCE.PARAM = args.softce_param
++
++    if args.gdrnet_soft_mode is not None:
++        cfg.GDRNET.SOFT_MODE = args.gdrnet_soft_mode
++    if args.gdrnet_soft_param is not None:
++        cfg.GDRNET.SOFT_PARAM = args.gdrnet_soft_param
++    cfg.GDRNET.USE_WEIGHTS = not args.gdrnet_no_weights
++
++    cfg.TRANSFORM.BASIC_PHOTOMETRIC = not args.no_basic_photometric
++    if args.basic_cj is not None:
++        cfg.TRANSFORM.BASIC_CJ = list(args.basic_cj)
++    if args.basic_gray_p is not None:
++        cfg.TRANSFORM.BASIC_GRAY_P = args.basic_gray_p
++
+     if args.dg_mode == 'DG':
+         cfg.merge_from_file("./configs/datasets/GDRBench.yaml")
+     elif args.dg_mode == 'ESDG':
+diff --git a/utils/misc.py b/utils/misc.py
+index bec2567..7a7de62 100644
+--- a/utils/misc.py
++++ b/utils/misc.py
+@@ -5,7 +5,10 @@ import numpy as np
+ from collections import Counter
+ ALL_DATASETS=['APTOS','DEEPDR','FGADR','IDRID','MESSIDOR','RLDR']
+ ESDG_DATASETS = ['APTOS','DEEPDR','FGADR','IDRID','MESSIDOR','RLDR','DDR','EYEPACS']
+-ALL_METHODS = ['GDRNet', 'ERM', 'GREEN', 'CABNet', 'MixupNet', 'MixStyleNet', 'Fishr', 'DRGen']
++ALL_METHODS = ['GDRNet', 'ERM', 'CoralDG', 'SoftCoralDG', 'CoralGDRNet', 'GREEN', 'CABNet', 'MixupNet', 'MixStyleNet', 'Fishr', 'DRGen',
++               'GDRNetQuad', 'GDRNetGMax', 'AdaINSwap', 'AdaINBank', 'AdaptCJ', 'MetaCJ',
++               'ClusterCJ', 'PCOL', 'SoftCE', 'GDRNetSoft', 'SoftCoralGDRNet',
++               'ERMNdcl', 'GDRNetNdcl', 'CornGDRNet', 'CornERM', 'CornBW']
+ 
+ def count_samples_per_class(targets, num_classes):
+     counts = Counter()
+diff --git a/utils/validate.py b/utils/validate.py
+index c7cac94..86c9ce5 100644
+--- a/utils/validate.py
++++ b/utils/validate.py
+@@ -1,5 +1,6 @@
++import numpy as np
+ import torch
+-from sklearn.metrics import roc_auc_score, accuracy_score, f1_score
++from sklearn.metrics import roc_auc_score, accuracy_score, f1_score, confusion_matrix
+ import logging
+ 
+ # validate the algorithm by AUC, accuracy and f1 score on val/test datasets
+@@ -7,6 +8,8 @@ import logging
+ def algorithm_validate(algorithm, data_loader, writer, epoch, val_type):
+     algorithm.eval()
+     criterion = torch.nn.CrossEntropyLoss()
++    num_classes = algorithm.cfg.DATASET.NUM_CLASSES
++    all_labels = list(range(num_classes))
+     with torch.no_grad():
+         softmax = torch.nn.Softmax(dim=1)
+         loss = 0
+@@ -27,26 +30,46 @@ def algorithm_validate(algorithm, data_loader, writer, epoch, val_type):
+             label_list.append(label.cpu().data.numpy())
+             pred_list.append(pred.cpu().data.numpy())
+             output_list.append(output_sf.cpu().data.numpy())
+-        
++
+         label = [item for sublist in label_list for item in sublist]
+         pred = [item for sublist in pred_list for item in sublist]
+         output = [item for sublist in output_list for item in sublist]
+ 
+         acc = accuracy_score(label, pred)
+-        f1 = f1_score(label, pred, average='macro')
+-    
++        # macro F1 over all NUM_CLASSES classes. `labels` is pinned so a class that
++        # is absent from this split still counts (as 0) instead of silently
++        # shrinking the average over fewer classes.
++        f1 = f1_score(label, pred, average='macro', labels=all_labels, zero_division=0)
++        # per-class F1: same pinning, so this is always a length-NUM_CLASSES vector
++        # and c_k means the same class in every log line / every domain.
++        f1_per_class = f1_score(label, pred, average=None, labels=all_labels, zero_division=0)
++
+         auc_ovo = roc_auc_score(label, output, average='macro', multi_class='ovo')
+ 
++        # support = how many test samples each class actually has. Needed to read
++        # a per-class F1 of 0.0 correctly (no samples vs. samples all missed).
++        support = np.bincount(np.asarray(label, dtype=int), minlength=num_classes)
++        pred_count = np.bincount(np.asarray(pred, dtype=int), minlength=num_classes)
++
+         loss = loss / len(data_loader)
+ 
+         if val_type in ['val', 'test']:
+             writer.add_scalar('info/{}_accuracy'.format(val_type), acc, epoch)
+             writer.add_scalar('info/{}_loss'.format(val_type), loss, epoch)
+             writer.add_scalar('info/{}_auc_ovo'.format(val_type), auc_ovo, epoch)
+-            writer.add_scalar('info/{}_f1'.format(val_type), f1, epoch)     
+-                
++            writer.add_scalar('info/{}_f1'.format(val_type), f1, epoch)
++            for c in range(num_classes):
++                writer.add_scalar('per_class_f1_{}/c{}'.format(val_type, c), f1_per_class[c], epoch)
++
+             logging.info('{} - epoch: {}, loss: {}, acc: {}, auc: {}, F1: {}.'.format
+             (val_type, epoch, loss, acc, auc_ovo, f1))
++            logging.info('{} - per-class F1: [{}]'.format(
++                val_type, ', '.join('c{}: {:.4f}'.format(c, f1_per_class[c]) for c in range(num_classes))))
++            logging.info('{} - support: {} | predicted: {}'.format(
++                val_type, support.tolist(), pred_count.tolist()))
++            if epoch % 20 == 0 or epoch >= algorithm.cfg.EPOCHS:
++                cm = confusion_matrix(label, pred, labels=all_labels)
++                logging.info('{} - confusion matrix (rows=true, cols=pred):\n{}'.format(val_type, cm))
+ 
+     algorithm.train()
+-    return auc_ovo, loss
+\ No newline at end of file
++    return auc_ovo, loss
