@@ -4,8 +4,8 @@
 #   and the pooled model (all6: trained on all six sites).
 # Arguments are those recorded in the log.txt Namespace of the original runs (DGDR/main.py, GDRNet, DG mode,
 # 5 classes, validation every 10 epochs, 100 epochs, cfg.SEED 42). Run names are the ones the analysis code
-# reads from $DR_OUT/runs. Seeds 43 / 44: experiments/E26_seed/run_train.sh. ViT-B/16 / RETFound:
-# experiments/E14_backbone_ext/run_all.sh. Single-source models: experiments/E06_single_source_ordinal/.
+# reads from $DR_OUT/runs. Seeds 43 / 44: training/train_gdrnet_seeds.sh. ViT-B/16 / RETFound:
+# training/train_gdrnet_backbones.sh. Single-source models: training/train_single_source*.sh.
 #
 #   GPU=0 DR_OUT=./outputs bash training/train_gdrnet_resnet50.sh
 set -uo pipefail

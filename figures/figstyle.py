@@ -10,15 +10,22 @@ SHADE = "#e9e8e3"
 GRID = "#e6e6e6"
 
 import os
-DATA = os.environ.get("DR_ANALYSES", os.path.join(os.environ.get("DR_OUT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "outputs")), "analyses"))
+DATA = os.environ.get("DR_RESULTS", os.path.join(os.environ.get("DR_OUT", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "outputs")), "results"))
 
 CAT_COLOUR = {"met": DARK, "thr": BLUE, "ord": ORANGE}
-CAT_KO = {"목표 달성": "met", "threshold 문제": "thr", "순서 문제": "ord"}
+CAT_KO = {"target met": "met", "threshold problem": "thr", "ordering problem": "ord"}
 
 
 def setup():
     names = {f.name for f in font_manager.fontManager.ttflist}
-    family = "Inter" if "Inter" in names else "Helvetica"
+    family = "Helvetica"
+    if family not in names:   # metric-compatible clone (URW base35, e.g. Debian fonts-urw-base35)
+        for d in (os.environ.get("DR_FONT_DIR", ""), "/usr/share/fonts/opentype/urw-base35"):
+            if d and os.path.exists(os.path.join(d, "NimbusSans-Regular.otf")):
+                for f in ("NimbusSans-Regular.otf", "NimbusSans-Bold.otf", "NimbusSans-Italic.otf"):
+                    font_manager.fontManager.addfont(os.path.join(d, f))
+                family = "Nimbus Sans"
+                break
     mpl.rcParams.update({
         "font.family": family,
         "font.size": 8,

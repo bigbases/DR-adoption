@@ -2,8 +2,8 @@
 
 Spec85 [95% interval] on both scores against the 0.825 bound; marker colour =
 diagnosis, open marker = borderline (interval contains 0.825).
-Sources: E22 correction_20261013 (ResNet-50 seed 42, ViT-B/16, RETFound) and
-E26 e22_s43 / e22_s44 (ResNet-50 seeds 43, 44).
+Sources: step1_diagnosis correction_20261013 (ResNet-50 seed 42, ViT-B/16, RETFound) and
+seeds diag_s43 / diag_s44 (ResNet-50 seeds 43, 44).
 """
 import sys
 from pathlib import Path
@@ -19,11 +19,11 @@ import figstyle as S  # noqa: E402
 S.setup()
 
 CONFIGS = [  # (key, label, file, backbone)
-    ("s42", "ResNet-50 (main)", f"{S.DATA}/E22/correction_20261013/diag_site_corrected.csv", "resnet50"),
-    ("s43", "ResNet-50 seed 43", f"{S.DATA}/E26/e22_s43/diag_site.csv", "resnet50"),
-    ("s44", "ResNet-50 seed 44", f"{S.DATA}/E26/e22_s44/diag_site.csv", "resnet50"),
-    ("vit", "ViT-B/16", f"{S.DATA}/E22/correction_20261013/diag_site_corrected.csv", "vit"),
-    ("ret", "RETFound", f"{S.DATA}/E22/correction_20261013/diag_site_corrected.csv", "retfound"),
+    ("s42", "ResNet-50 (main)", f"{S.DATA}/step1_diagnosis/correction_20261013/diag_site_corrected.csv", "resnet50"),
+    ("s43", "ResNet-50 seed 43", f"{S.DATA}/seeds/diag_s43/diag_site.csv", "resnet50"),
+    ("s44", "ResNet-50 seed 44", f"{S.DATA}/seeds/diag_s44/diag_site.csv", "resnet50"),
+    ("vit", "ViT-B/16", f"{S.DATA}/step1_diagnosis/correction_20261013/diag_site_corrected.csv", "vit"),
+    ("ret", "RETFound", f"{S.DATA}/step1_diagnosis/correction_20261013/diag_site_corrected.csv", "retfound"),
 ]
 
 # (row label, model_type, target, set)

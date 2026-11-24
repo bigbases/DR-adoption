@@ -1,8 +1,8 @@
 """Fig. Spec85 before and after local retraining (main text, ordering-problem branch).
 
 Spec85 on the evaluation side of five splits, point estimate and 95% interval, for the external model (locked),
-last-layer retraining (E24 rule, as recomputed in E25) and full fine-tuning (random condition), 795 local images.
-Numbers: E25/finetune_results.csv (metric spec85). APTOS / Retinal-Lesions / NMC pooled = the single model,
+last-layer retraining (lastlayer rule, as recomputed in finetune) and full fine-tuning (random condition), 795 local images.
+Numbers: finetune/finetune_results.csv (metric spec85). APTOS / Retinal-Lesions / NMC pooled = the single model,
 DDR / NMC multi-source = mean of the six multi-source models.
 
   python figures/make_fig_ordering_branch.py out.pdf
@@ -16,26 +16,25 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import figstyle as S  # noqa: E402
 
 M = "20260901_GDRNet_ce_resnet50_"
 SITES = [  # label, level, model, target
     ("APTOS\n(control: threshold problem)", "model", M + "lodo-APTOS", "APTOS"),
     ("Retinal-Lesions", "model", M + "lodo-RLDR", "RLDR"),
-    ("DDR*", "group", "lodo 6개 평균", "DDR"),          # * = borderline diagnosis (main text Table 4)
-    ("NMC\n(multi-source)", "group", "lodo 6개 평균", "NMC"),
+    ("DDR*", "group", "lodo mean of 6", "DDR"),          # * = borderline diagnosis (main text Table 4)
+    ("NMC\n(multi-source)", "group", "lodo mean of 6", "NMC"),
     ("NMC\n(pooled model)", "model", "20260909_GDRNet_ce_resnet50_all6", "NMC"),
 ]
 METHODS = [("locked", S.EXT, "External model"),
-           ("lastlayer_E24", S.LAST, "Last-layer retraining, 795 local images"),
+           ("lastlayer_lastlayer", S.LAST, "Last-layer retraining, 795 local images"),
            ("finetune_random", S.FULL, "Full fine-tuning, 795 local images")]
 TARGET = 0.825
 DX = 0.22
 
 
 def load():
-    rows = list(csv.DictReader(open(os.path.join(S.DATA, "E25", "finetune_results.csv"))))
+    rows = list(csv.DictReader(open(os.path.join(S.DATA, "finetune", "finetune_results.csv"))))
     out = {}
     for _, level, model, target in SITES:
         for meth, _, _ in METHODS:

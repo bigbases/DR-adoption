@@ -1,10 +1,10 @@
-"""Fig. Grades of two reader groups for the same images (main text, reference standards; E17 task 1).
+"""Fig. Grades of two reader groups for the same images (main text, reference standards; reference_standard task 1).
 
 (a) Cross-tabulation of EyePACS and consensus-panel grades of the 1,593 Retinal-Lesions images
-    (E17/task1/table_CxE.csv; rows = consensus, columns = EyePACS).
+    (reference_standard/task1/table_CxE.csv; rows = consensus, columns = EyePACS).
 (b) EyePACS minus consensus thresholds on the latent severity axis of the graded response model, logistic link,
-    equal reader slopes (E17/task1/delta_tau.csv, model H1eq, 95% interval). Bands: range of the point estimates
-    over reader-slope ratios 0.25-4 (E17/task1/profile_ratio.csv, logistic).
+    equal reader slopes (reference_standard/task1/delta_tau.csv, model H1eq, 95% interval). Bands: range of the point estimates
+    over reader-slope ratios 0.25-4 (reference_standard/task1/profile_ratio.csv, logistic).
 
   python figures/make_fig_reference_standards.py out.pdf
 """
@@ -19,10 +19,9 @@ import numpy as np  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import figstyle as S  # noqa: E402
 
-T1 = os.path.join(S.DATA, "E17", "task1")
+T1 = os.path.join(S.DATA, "reference_standard", "task1")
 
 
 def load():

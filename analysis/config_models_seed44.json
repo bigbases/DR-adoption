@@ -1,0 +1,63 @@
+{
+ "_comment": [
+  "seeds seed 44: GDRNet ResNet-50 CE lodo x6 (S2) and all6 (S3) retrained with seed 44; outputs in seeds/outputs/s44 (backbones format).",
+  "Same loaders as the backbones ViT/RETFound GDRNet entries (backbones_outputs). domains order unchanged (seeds)."
+ ],
+ "domains": [
+  "APTOS",
+  "DEEPDR",
+  "FGADR",
+  "IDRID",
+  "MESSIDOR",
+  "RLDR",
+  "DDR",
+  "DDRs"
+ ],
+ "gdr_targets": [
+  "APTOS",
+  "DEEPDR",
+  "FGADR",
+  "IDRID",
+  "MESSIDOR",
+  "RLDR"
+ ],
+ "backbones": "$DR_OUT/results/seeds/outputs/s44",
+ "models": [
+  {
+   "setting": "S2",
+   "loader": "backbones_outputs",
+   "set": "full",
+   "backbone": "resnet50",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "lodo-{t}",
+   "run": "20261013_GDRNet_ce_resnet50_lodo-{t}"
+  },
+  {
+   "setting": "S3",
+   "loader": "backbones_outputs",
+   "set": "crossval",
+   "backbone": "resnet50",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "all6",
+   "run": "20261013_GDRNet_ce_resnet50_all6"
+  }
+ ]
+}

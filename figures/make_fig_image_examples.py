@@ -1,10 +1,10 @@
 """Supp. Fig. Image examples from the lesion-profile audit (split 0, evaluation side).
 
-Images, values and cells: E27/export/selected_examples.csv and E27/export/examples/ (rank 1 of each cell; the
+Images, values and cells: image_examples/export/selected_examples.csv and image_examples/export/examples/ (rank 1 of each cell; the
 single-lesion "missed" column shows the largest such cell at each site). NMC images exist only on the server that
-holds the NMC data (E27 export); they are de-identified images (date-time text and corner marks removed).
+holds the NMC data (image_examples export); they are de-identified images (date-time text and corner marks removed).
 Retinal-Lesions circles: each official lesion mask (896 x 896) is brought to the GDRBench image geometry with the
-GDRBench preprocessing (as in E27/e27_export.py) and resized to 512; mask pixels of one lesion type closer than
+GDRBench preprocessing (as in image_examples/examples_export.py) and resized to 512; mask pixels of one lesion type closer than
 MERGE_PX are grouped, and each group gets a circle around it (centre = group centre, radius = farthest group pixel
 + PAD_PX, at least MIN_R_PX). Microaneurysm, haemorrhage, hard exudate and cotton-wool spot are marked.
 
@@ -24,11 +24,10 @@ from PIL import Image  # noqa: E402
 from scipy import ndimage  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
 import figstyle as S  # noqa: E402
 
 PROJ_ROOT = os.environ.get("DR_PROJ", os.path.dirname(HERE))
-EXP = os.path.join(S.DATA, "E27", "export")
+EXP = os.path.join(S.DATA, "image_examples", "export")
 RL_RAW = os.path.join(PROJ_ROOT, "datasets/_downloads/retinal_lesions_raw/retinal-lesions-v20191227/"
                       "retinal-lesions-v20191227")
 LESIONS = ["retinal_hemorrhage", "microaneurysm", "hard_exudate", "cotton_wool_spots"]   # drawing order
@@ -59,8 +58,8 @@ def pick(rows, site, cell):
 
 def rl_circles(iid):
     """Circles (x, y, r, lesion) in 512-pixel coordinates of the GDRBench image."""
-    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "experiments", "E21_nmc"))
-    import prep as PREP  # GDRBench rvsize code, as in E21 / E27 export
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "data_prep"))
+    import nmc_images as PREP  # GDRBench rvsize code, as in nmc / image_examples export
     ns = PREP.rv()
     img = ns["imread"](os.path.join(RL_RAW, "images_896x896", iid + ".jpg"))
     _, borders, _ = ns["process_without_gb"](img.copy())

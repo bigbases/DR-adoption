@@ -1,9 +1,9 @@
 """Supp. Fig. Weights placed on lesions (same 1,593 Retinal-Lesions images, same lesion features).
 
 (a) Standardised coefficients (95% intervals) of cumulative-logit regressions of each reader group's grades on the
-    lesion features, E15/task2/reader_coefs.csv (version gt0, labels consensus / eyepacs).
+    lesion features, per_image_lesion/task2/reader_coefs.csv (version gt0, labels consensus / eyepacs).
 (b) Change in the standardised external-model score per SD of a lesion feature within the same consensus grade
-    (95% intervals), E19/task6/fig2_tracking.csv (variant gt0, method score, ResNet-50 CE at Retinal-Lesions):
+    (95% intervals), public_sites/task6/fig2_tracking.csv (variant gt0, method score, ResNet-50 CE at Retinal-Lesions):
     the multi-source model trained without Retinal-Lesions (S2 lodo-RLDR, level model) and the mean of the four
     single-source models (S1, level cell, APTOS;DEEPDR;IDRID;MESSIDOR).
 Presence and count of fibrous proliferation and neovascularisation are not shown.
@@ -19,7 +19,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import figstyle as S  # noqa: E402
 
 LES = [("MA", "Microaneurysm"), ("HE", "Haemorrhage"), ("EX", "Hard exudate"), ("CWS", "Cotton-wool spot")]
@@ -32,7 +31,7 @@ XMAX_A = 4.7      # intervals beyond this are drawn as arrows, upper bound writt
 
 
 def load_a():
-    rows = [r for r in csv.DictReader(open(os.path.join(S.DATA, "E15", "task2", "reader_coefs.csv")))
+    rows = [r for r in csv.DictReader(open(os.path.join(S.DATA, "per_image_lesion", "task2", "reader_coefs.csv")))
             if r["version"] == "gt0"]
     out = {}
     for lab in ("consensus", "eyepacs"):
@@ -44,7 +43,7 @@ def load_a():
 
 
 def load_b():
-    rows = [r for r in csv.DictReader(open(os.path.join(S.DATA, "E19", "task6", "fig2_tracking.csv")))
+    rows = [r for r in csv.DictReader(open(os.path.join(S.DATA, "public_sites", "task6", "fig2_tracking.csv")))
             if r["backbone"] == "resnet50" and r["head"] == "ce" and r["target"] == "Retinal-Lesions"
             and r["method"] == "score" and r["variant"] == "gt0"]
     sel = {"multi": lambda r: r["model_type"] == "S2" and r["train_site_or_heldout"] == "lodo-RLDR" and r["level"] == "model",

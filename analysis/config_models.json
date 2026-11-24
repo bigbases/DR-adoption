@@ -1,0 +1,170 @@
+{
+ "_comment": [
+  "public_sites model list = public_sites_v1 list + RETFound (as foreseen in the public_sites_v1 config comment and prereg §0).",
+  "S1 backbones add 'retfound'; S2 / S3 add backbones_outputs entries with backbone retfound. Everything else is the public_sites_v1 config.",
+  "Every seed depends only on (set code, dom_idx, split, label, draw), never on the order of this list.",
+  "loader: single_source (runs/<run>/all_domains.npz + head .pth), target_outputs_npz (multisource), all6_crossval_npz (pooled),",
+  "  backbones_outputs (results/backbones/outputs/<run>/<DOMAIN>.npz; set full | crossval). ddr: DDR / DDRs from backbones <run>/DDR.npz."
+ ],
+ "domains": [
+  "APTOS",
+  "DEEPDR",
+  "FGADR",
+  "IDRID",
+  "MESSIDOR",
+  "RLDR",
+  "DDR",
+  "DDRs"
+ ],
+ "gdr_targets": [
+  "APTOS",
+  "DEEPDR",
+  "FGADR",
+  "IDRID",
+  "MESSIDOR",
+  "RLDR"
+ ],
+ "backbones": "$DR_OUT/results/backbones/outputs",
+ "models": [
+  {
+   "setting": "S1",
+   "loader": "single_source",
+   "backbones": [
+    "resnet50",
+    "vit",
+    "retfound"
+   ],
+   "heads": [
+    "ce",
+    "coral"
+   ],
+   "sources": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "targets": "all_but_source",
+   "ddr": true,
+   "run": {
+    "coral": "20260821_ERM_coral_{bb}_single-{src}",
+    "ce": "20260911_ERM_ce_{bb}_single-{src}"
+   },
+   "head_ckpt": {
+    "coral": "last",
+    "ce": "best"
+   }
+  },
+  {
+   "setting": "S2",
+   "loader": "target_outputs_npz",
+   "backbone": "resnet50",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "lodo-{t}",
+   "run": "20260901_GDRNet_ce_resnet50_lodo-{t}",
+   "path": "$DR_OUT/results/outputs_multisource/ordinal_recalib/target_outputs/{run}.npz"
+  },
+  {
+   "setting": "S2",
+   "loader": "backbones_outputs",
+   "set": "full",
+   "backbone": "vit",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "lodo-{t}",
+   "run": "20260930_GDRNet_ce_vit_lodo-{t}"
+  },
+  {
+   "setting": "S2",
+   "loader": "backbones_outputs",
+   "set": "full",
+   "backbone": "retfound",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "lodo-{t}",
+   "run": "20260930_GDRNet_ce_retfound_lodo-{t}"
+  },
+  {
+   "setting": "S3",
+   "loader": "all6_crossval_npz",
+   "backbone": "resnet50",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "all6",
+   "run": "20260909_GDRNet_ce_resnet50_all6",
+   "pooled_run": "20260909_GDRNet_ce_resnet50_all6/last",
+   "path": "$DR_OUT/results/outputs_pooled/per_domain_boundary/outputs/last_outputs.npz"
+  },
+  {
+   "setting": "S3",
+   "loader": "backbones_outputs",
+   "set": "crossval",
+   "backbone": "vit",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "all6",
+   "run": "20260930_GDRNet_ce_vit_all6"
+  },
+  {
+   "setting": "S3",
+   "loader": "backbones_outputs",
+   "set": "crossval",
+   "backbone": "retfound",
+   "head": "ce",
+   "ddr": true,
+   "targets": [
+    "APTOS",
+    "DEEPDR",
+    "FGADR",
+    "IDRID",
+    "MESSIDOR",
+    "RLDR"
+   ],
+   "source": "all6",
+   "run": "20260930_GDRNet_ce_retfound_all6"
+  }
+ ]
+}
