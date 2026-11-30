@@ -1,10 +1,14 @@
-# Adopting an external DR grading model at a new site: code
+# Pre-adoption assessment of deep learning models for diabetic retinopathy screening: can threshold recalibration meet the referral target under local grading?
 
-Code for every number in the paper: training the external GDRNet models, their per-image outputs at the
+Code of the paper. It contains the adoption decision procedure as a stand-alone tool for a receiving site
+(section 1), and the code for every number in the paper: training the external GDRNet models, their per-image outputs at the
 GDRBench sites, DDR and the hospital site (NMC), the Step 1 diagnosis, the branch tests of RQ1-RQ4, and the
 tables and figures.
 
 ```
+procedure/              the adoption decision procedure (Steps 1 and 2) for one site's CSV file; CPU, numpy only
+examples/aptos/         worked example on a public dataset (APTOS)
+tests/                  checks that procedure/ matches the analysis code
 DGDR/                   GDRNet authors' code (github.com/chehx/DGDR @ 10f3397) with local additions
                         (docs/DGDR_local_changes.patch); the paper uses only --algorithm GDRNet
 data_prep/              GDRBench images and masks, Retinal-Lesions, DDR / IDRiD lesion releases, NMC data
@@ -26,7 +30,55 @@ preregistration/        frozen analysis plans, one folder per results folder (sh
 docs/                   experiment_ids.md, translations.md, DGDR_local_changes.patch
 ```
 
-## 1. Environment
+## 1. The procedure at your site
+
+`procedure/adoption_check.py` runs Step 1 (diagnosis) and Step 2 (lesion-profile audit) on the outputs of a received
+model for a site's labelled images. It needs Python 3 and numpy only.
+
+```bash
+python procedure/adoption_check.py --input site.csv --out report/          # 2,000 bootstrap replicates
+python procedure/adoption_check.py --input site.csv --out report/ --n-boot 2000 --seed 20261130 --min-profile 20
+```
+
+**Input.** A CSV file with one row per labelled image.
+
+| Column | Required | Contents |
+|---|---|---|
+| `image_id` | yes | any identifier |
+| `grade` | yes (or `referable`) | the site's reference grade, 0-4 on the international scale; referable = grade 2 or higher |
+| `referable` | instead of `grade` | 0 / 1 |
+| `p0` ... `p4` | yes | the received model's grade probabilities (softmax output); each row sums to 1 |
+| `patient_id` | no | if given, the bootstrap resamples patients instead of images |
+| `profile` | no | lesion profile of the image (e.g. `exudates only, no MA`); needed for Step 2 |
+
+`procedure/from_npz.py <outputs.npz> <input.csv>` writes this file from a per-image output file of this repository
+(keys `labels` and `probs` or `logits`).
+
+**Output** (in `--out`).
+
+| File | Contents |
+|---|---|
+| `report.md` | the report: Step 1 table, diagnosis, flags, indicated action; Step 2 table |
+| `step1.json` | locked-rule sensitivity and specificity, Spec85 on s and on P(y>=2\|x), each with its estimate and 95% percentile interval; `diagnosis` (target met / threshold problem / ordering problem), `diagnosis_on_P`, `flags`, `stop_recalibration`, `action` |
+| `step2.csv` | per profile and class (referable / non-referable): number of images, `reported` (at least `--min-profile` images), referral rate at a common specificity of 0.825 with its interval |
+
+The definitions are those of the paper: target = sensitivity > 0.85 and specificity > 0.825 for referring grade 2 or
+higher; locked rule = refer if the grade of maximum probability is 2 or higher; s = expected grade; Spec85(u) = the
+highest specificity of a threshold on u that keeps sensitivity at 0.85 or higher. Flags mark a borderline diagnosis
+(the Spec85 interval contains 0.825, or the diagnoses on s and P(y>=2|x) differ) and borderline target attainment
+(Table *Decision rules of the procedure* of the paper). Step 2 sets the threshold on s at the weighted 0.825-quantile of the non-referable scores and
+refers images above it.
+
+**Checks.** `python tests/test_procedure.py` checks on synthetic data that Spec85 and the audit threshold equal
+those of `analysis/step1_diagnosis.py` and `analysis/rq1_lastlayer_pilot.py`, and runs the tool end to end.
+
+**Worked example (APTOS).** With the GDRBench images in place (section Data), `GPU=0 bash examples/aptos/run_example.sh`
+trains the external model of the paper for APTOS (GDRNet ResNet-50, seed 42,
+trained on the other five GDRBench sites), writes its outputs on the APTOS images, converts them and runs the
+procedure. The paper reports APTOS as a threshold problem for this model (Table *Step 1 diagnosis*). No model weights are
+distributed; every model is retrained by the commands in section Training and per-image outputs.
+
+## 2. Environment
 
 ```bash
 pip install -r requirements.txt     # Python 3.10, torch 2.9.1, torchvision 0.24.1, CUDA 12.8
@@ -37,7 +89,7 @@ Training and inference use one GPU (`GPU=<id>`). Analyses run on CPU with one th
 otherwise). The figures use the Inter font: `figures/figstyle.py` takes it from `DR_FONT_DIR` or a TeX Live
 install.
 
-## 2. Paths
+## 3. Paths
 
 All commands are run from the repository root.
 
@@ -52,7 +104,7 @@ All commands are run from the repository root.
 Per-image output files store absolute image paths; the code reads them relative to `.../GDRBench/images/`, so
 outputs written on one machine can be analysed on another.
 
-## 3. Data
+## 4. Data
 
 **GDRBench (APTOS, DeepDR, FGADR, IDRiD, Messidor-2, Retinal-Lesions, DDR).** Obtain the preprocessed images as
 described in `DGDR/GDRBench/README.md`, put the archive at `datasets/gdrbench_images.zip`, then
@@ -75,7 +127,7 @@ The splits are those of the GDRNet authors (`DGDR/GDRBench/splits/`).
 JPEG decode, one per line). `data_prep/nmc_*.py` derive everything else (anonymous serials, stages, exclusions,
 splits, GDRBench-format images). No original file name or hospital pseudonym is written to any result.
 
-## 4. Training and per-image outputs
+## 5. Training and per-image outputs
 
 ```bash
 GPU=0 bash scripts/train_all.sh                 # every section in order
@@ -97,7 +149,7 @@ GPU=0 bash scripts/train_all.sh resnet50 outputs  # or some of them
 last-epoch weights (`<run>/last/`). `training/infer_outputs.py` checks its argmax against the epoch-100 confusion
 matrices in each run's `log.txt`.
 
-## 5. Analyses
+## 6. Analyses
 
 `scripts/pipeline.sh` defines the analysis steps and their order; each step runs once (its marker
 `$DR_OUT/logs/done_<step>` makes later calls skip it) and first copies the frozen plans from `preregistration/`
@@ -127,7 +179,7 @@ PROCS=20 bash scripts/reproduce_fig_ordering_branch.sh   # or only what one tabl
 Most analysis scripts also have a `synthetic` stage that runs the whole analysis on random scores in a scratch
 folder (`--out`); it only tests the code.
 
-## 6. Reproducing the tables and figures
+## 7. Reproducing the tables and figures
 
 Each `scripts/reproduce_*.sh` runs the analyses it needs (skipping those already done) and draws its figure to
 `$DR_OUT/figures/`. Files below are under `$DR_OUT/results/`. Tables and figures are named by the beginning of
@@ -154,7 +206,7 @@ Numbers that appear only in the text: out-of-sample check of Spec85 `additional_
 EyePACS grades `additional_checks/s17_rl_refstd.csv`; EyePACS referral rates by lesion profile `tables/rl_audit.csv`;
 retraining data-amount curve `label_amount/task2_curve.csv`; DDR split `ddr_split/`.
 
-## 7. Notes
+## 8. Notes
 
 - **Locked-rule correction.** The first Step 1 run and the first last-layer rows used one image's prediction for
   every image (`pred_M0` row 0). `analysis/step1_fix_locked.py` recomputes them; all later analyses, tables and
@@ -181,3 +233,31 @@ retraining data-amount curve `label_amount/task2_curve.csv`; DDR split `ddr_spli
   last-epoch weights to `<run>/last/`, which every analysis uses; the final test pass on the best-validation model
   is dropped, so the logged test metric is the last-epoch one. The other additions are algorithms that were
   explored and are not used in the paper.
+
+## 9. Random seeds
+
+numpy generators are seeded with `default_rng([seed, ...])`; the extra integers identify the site, split, draw or
+label set, as written in each script.
+
+| Purpose | Seed | Where |
+|---|---|---|
+| GDRNet training (main configuration; robustness seeds) | 42; 43, 44 | `training/train_gdrnet_resnet50.sh`, `training/train_gdrnet_seeds.sh` |
+| Single-source models | 0 | `training/train_single_source*.sh` |
+| Adjustment / evaluation splits (20) and k-shot draws (10), public sites | 20260929: `[seed, set, site, split]`, `[seed, set, site, split, k, draw]` | `analysis/rq1_recal_benchmark.py` |
+| Image bootstrap; unit resampling; folds; auxiliary draws (public sites) | 20260930; 20260931; 20260932; 20260933 | `analysis/lib_public.py` |
+| Reference-standard analyses | 20261001 | `analysis/lib_refstd.py` |
+| NMC splits | 20261007: `[seed, 21, split]` | `data_prep/nmc_splits.py` |
+| NMC diagnosis and branch tests | 20261011 | `analysis/rq3_nmc.py` |
+| Step 1 diagnosis | 20261012 | `analysis/step1_diagnosis.py` |
+| Last-layer retraining (pilot; all sites and adjustment draws) | 20261013; 20261014 | `analysis/rq1_lastlayer_pilot.py`, `analysis/rq1_lastlayer.py` |
+| Full fine-tuning units | 20261015 | `analysis/rq1_finetune_units.py` |
+| Labelled images needed, retraining amount, paper tables | 20261022 | `analysis/rq2_label_budget.py`, `analysis/rq1_retraining_amount.py`, `analysis/paper_tables.py` |
+| Stand-alone procedure (default) | 20261130 | `procedure/adoption_check.py --seed` |
+
+GDRNet training is not bit-for-bit reproducible, because the GPU randomness of its fundus augmentation is not
+seeded (`DGDR/configs/defaults.py`).
+
+## 10. License
+
+MIT (`LICENSE`) for everything outside `DGDR/`. `DGDR/` is a copy of the GDRNet authors' code
+(github.com/chehx/DGDR) with local changes and is not covered by that license.

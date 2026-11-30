@@ -5,3 +5,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# outputs of the worked example
+/examples/aptos/aptos_input.csv
+/examples/aptos/report/
