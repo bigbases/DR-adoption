@@ -9,3 +9,6 @@ __pycache__/
 # outputs of the worked example
 /examples/aptos/aptos_input.csv
 /examples/aptos/report/
+
+# GDRNet authors' code, fetched by scripts/setup_dgdr.sh (not distributed)
+/DGDR/

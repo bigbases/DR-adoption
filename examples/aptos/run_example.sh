@@ -13,6 +13,7 @@ export DR_OUT=${DR_OUT:-$PWD/outputs} DR_PROJ=${DR_PROJ:-$PWD} CUDA_VISIBLE_DEVI
 PYTHON=${PYTHON:-python}
 RUN=20260901_GDRNet_ce_resnet50_lodo-APTOS
 HERE=examples/aptos
+[ -d DGDR ] || bash scripts/setup_dgdr.sh
 
 # 1. External model: trained on DeepDR, FGADR, IDRiD, Messidor-2 and Retinal-Lesions (skipped if already trained)
 if [ ! -e "$DR_OUT/runs/$RUN/done" ]; then

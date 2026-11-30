@@ -9,8 +9,9 @@ tables and figures.
 procedure/              the adoption decision procedure (Steps 1 and 2) for one site's CSV file; CPU, numpy only
 examples/aptos/         worked example on a public dataset (APTOS)
 tests/                  checks that procedure/ matches the analysis code
-DGDR/                   GDRNet authors' code (github.com/chehx/DGDR @ 10f3397) with local additions
-                        (docs/DGDR_local_changes.patch); the paper uses only --algorithm GDRNet
+DGDR/                   not included: GDRNet authors' code (github.com/chehx/DGDR @ 10f3397) with local changes
+                        (docs/DGDR_local_changes.patch), set up by scripts/setup_dgdr.sh; the paper uses only
+                        --algorithm GDRNet
 data_prep/              GDRBench images and masks, Retinal-Lesions, DDR / IDRiD lesion releases, NMC data
 training/               every model and its per-image outputs (GPU)
 analysis/               every analysis (CPU); the file name says which part of the paper it serves:
@@ -73,7 +74,7 @@ refers images above it.
 those of `analysis/step1_diagnosis.py` and `analysis/rq1_lastlayer_pilot.py`, and runs the tool end to end.
 
 **Worked example (APTOS).** With the GDRBench images in place (section Data), `GPU=0 bash examples/aptos/run_example.sh`
-trains the external model of the paper for APTOS (GDRNet ResNet-50, seed 42,
+(after `scripts/setup_dgdr.sh`) trains the external model of the paper for APTOS (GDRNet ResNet-50, seed 42,
 trained on the other five GDRBench sites), writes its outputs on the APTOS images, converts them and runs the
 procedure. The paper reports APTOS as a threshold problem for this model (Table *Step 1 diagnosis*). No model weights are
 distributed; every model is retrained by the commands in section Training and per-image outputs.
@@ -82,7 +83,12 @@ distributed; every model is retrained by the commands in section Training and pe
 
 ```bash
 pip install -r requirements.txt     # Python 3.10, torch 2.9.1, torchvision 0.24.1, CUDA 12.8
+bash scripts/setup_dgdr.sh          # GDRNet authors' code at 10f3397 + local changes -> ./DGDR
 ```
+
+The GDRNet code is not distributed here because its repository has no license; `scripts/setup_dgdr.sh` clones it
+at the commit the paper used and applies `docs/DGDR_local_changes.patch`. Training and data preparation (GDRBench
+splits, `rvsize.ipynb`) need it; `procedure/` and the analyses (`analysis/`, `figures/`) do not.
 
 Training and inference use one GPU (`GPU=<id>`). Analyses run on CPU with one thread per process
 (`scripts/pipeline.sh` sets `CUDA_VISIBLE_DEVICES=` and the thread variables, and every analysis stops
@@ -228,7 +234,8 @@ retraining data-amount curve `label_amount/task2_curve.csv`; DDR split `ddr_spli
   those values, and floating-point roundoff below 1e-12 in a few summary tables (sums taken in a different
   order). The figures are identical; the Helvetica figures are drawn with the metric-compatible Nimbus Sans
   where Helvetica is not installed.
-- **DGDR.** `docs/DGDR_local_changes.patch` is the diff against upstream commit 10f3397. For the models in the
+- **DGDR.** `docs/DGDR_local_changes.patch` is the diff against upstream commit 10f3397 (`scripts/setup_dgdr.sh`
+  applies it). For the models in the
   paper the changes are: `--output` is used as given; `--save_ckpt` writes the best-validation weights and also the
   last-epoch weights to `<run>/last/`, which every analysis uses; the final test pass on the best-validation model
   is dropped, so the logged test metric is the last-epoch one. The other additions are algorithms that were
@@ -259,5 +266,5 @@ seeded (`DGDR/configs/defaults.py`).
 
 ## 10. License
 
-MIT (`LICENSE`) for everything outside `DGDR/`. `DGDR/` is a copy of the GDRNet authors' code
-(github.com/chehx/DGDR) with local changes and is not covered by that license.
+MIT (`LICENSE`). The GDRNet authors' code (github.com/chehx/DGDR) is not part of this repository and is not covered
+by this license; `scripts/setup_dgdr.sh` fetches it from its own repository.

@@ -1634,6 +1634,114 @@ index ab7211d..205c0f0 100644
 +# gradation this model actually had at epoch 10 before one-hot CE flattened it
 +# to 0.011/0.004. Swept over 0.5 / 0.7 / 1.0.
 +_C.SOFTCE.PARAM = 0.7
+diff --git a/dataset/balanced_sampler.py b/dataset/balanced_sampler.py
+new file mode 100644
+index 0000000..d86e98a
+--- /dev/null
++++ b/dataset/balanced_sampler.py
+@@ -0,0 +1,102 @@
++"""Batch sampler that puts every source domain in every batch.
++
++MetaCJ holds one source domain out of each batch as a pseudo target, so a batch
++missing a domain either cannot form a split or forms a degenerate one. The
++default `shuffle=True` loader cannot supply that. Measured on the real splits
++(APTOS 2921, DEEPDR 1600, FGADR 1454, IDRID 413, MESSIDOR 1384, RLDR 1281
++training images), at BATCH_SIZE 16 the probability that all five sources appear
++in a batch is:
++
++    target FGADR 0.512   MESSIDOR 0.512   RLDR 0.511
++           DEEPDR 0.522   APTOS 0.627     IDRID 0.782
++
++so roughly half of all batches are unusable, and the scarcest domain (IDRID,
++0.9 samples per batch) is absent from 41% of them outright. A pseudo target of
++one image is noise, and alpha[IDRID] would receive a fifth of the updates the
++others get.
++
++This sampler instead draws a fixed quota per domain: batch 16 over 5 domains is
++3,3,3,3,4, with the domain receiving the extra slot rotating so no domain is
++permanently oversampled. Each domain's images are shuffled and consumed in
++order, restarting independently when exhausted, so the small domains repeat
++within an epoch rather than the large ones being truncated.
++
++This changes the training distribution relative to every existing baseline --
++IDRID goes from 3.6% of the data to 20%. That confound is why the sweep runs a
++fixed-alpha arm through this same sampler: the difference between that arm and
++`nohue` is the sampler's effect, and the difference between it and the learned
++arm is alpha's.
++"""
++import torch
++from torch.utils.data import Sampler
++
++
++class DomainBalancedBatchSampler(Sampler):
++    """Yields lists of indices, each holding every domain.
++
++    domains:     per-sample domain id, len == len(dataset)
++    batch_size:  total samples per batch, must be >= num_domains
++    num_batches: batches per epoch; defaults to len(dataset) // batch_size so an
++                 epoch costs the same as the default loader's
++    """
++
++    def __init__(self, domains, batch_size, num_domains=None, num_batches=None,
++                 seed=0):
++        domains = torch.as_tensor(list(domains)).long()
++        self.num_domains = int(num_domains if num_domains is not None
++                               else domains.max().item() + 1)
++        if batch_size < self.num_domains:
++            raise ValueError('batch_size {} < num_domains {}: cannot place '
++                             'every domain in a batch'.format(
++                                 batch_size, self.num_domains))
++        self.by_domain = [torch.nonzero(domains == d, as_tuple=True)[0]
++                          for d in range(self.num_domains)]
++        empty = [d for d, ix in enumerate(self.by_domain) if ix.numel() == 0]
++        if empty:
++            raise ValueError('no training samples for domain(s) {}'.format(empty))
++
++        self.batch_size = int(batch_size)
++        self.num_batches = int(num_batches if num_batches is not None
++                               else len(domains) // batch_size)
++        self.seed = int(seed)
++        self._epoch = 0
++
++        base, extra = divmod(self.batch_size, self.num_domains)
++        self.base, self.extra = base, extra
++
++    def quotas(self, b):
++        """Per-domain counts for batch b; the `extra` slots rotate with b."""
++        q = [self.base] * self.num_domains
++        for j in range(self.extra):
++            q[(b + j) % self.num_domains] += 1
++        return q
++
++    def set_epoch(self, epoch):
++        self._epoch = int(epoch)
++
++    def __len__(self):
++        return self.num_batches
++
++    def __iter__(self):
++        g = torch.Generator()
++        g.manual_seed(self.seed + self._epoch)
++        # one shuffled stream per domain, refilled independently on exhaustion
++        order = [ix[torch.randperm(ix.numel(), generator=g)]
++                 for ix in self.by_domain]
++        pos = [0] * self.num_domains
++
++        for b in range(self.num_batches):
++            batch = []
++            for d, need in enumerate(self.quotas(b)):
++                while need > 0:
++                    avail = order[d].numel() - pos[d]
++                    if avail == 0:
++                        ix = self.by_domain[d]
++                        order[d] = ix[torch.randperm(ix.numel(), generator=g)]
++                        pos[d] = 0
++                        avail = order[d].numel()
++                    take = min(need, avail)
++                    batch.extend(order[d][pos[d]:pos[d] + take].tolist())
++                    pos[d] += take
++                    need -= take
++            yield batch
 diff --git a/dataset/data_manager.py b/dataset/data_manager.py
 index 22f7cda..61c879b 100644
 --- a/dataset/data_manager.py
@@ -1848,6 +1956,716 @@ index 0e13106..0b66ceb 100644
 +        _, test_auc = algorithm.validate(val_loader, test_loader, writer)
      os.mknod(os.path.join(log_path, 'done'))
      writer.close()
+diff --git a/modeling/adain.py b/modeling/adain.py
+new file mode 100644
+index 0000000..b1402b8
+--- /dev/null
++++ b/modeling/adain.py
+@@ -0,0 +1,192 @@
++"""AdaIN style manipulation on early feature maps.
++
++Two modules that share the same arithmetic and differ only in where the
++replacement style comes from:
++
++  AdaINSwap  - another sample in the same batch (empirical style)
++  AdaINBank  - a Gaussian fitted by EMA over all styles seen so far, so it can
++               emit styles no source domain actually has (off-manifold style)
++
++Both normalize a feature map by its own per-sample channel statistics and then
++re-apply a different (mu, sigma). Spatial structure is untouched, which is the
++point: the lesion geometry that carries the DR grade survives, unlike a
++photometric augmentation on the input image.
++
++Style exchange is gated by `active`, which the algorithm flips on once warmup
++is over (see AdaINSwap.update_epoch in algorithms.py).
++"""
++import random
++
++import torch
++import torch.nn as nn
++
++# channel width after each early stage of a Bottleneck ResNet (50/101)
++LAYER_CHANNELS = {'layer1': 256, 'layer2': 512, 'layer3': 1024}
++
++
++class _AdaINBase(nn.Module):
++    """Normalize by own channel stats, restyle with whatever _restyle returns."""
++
++    def __init__(self, p=1.0, eps=1e-6):
++        super().__init__()
++        self.p = p
++        self.eps = eps
++        # off until warmup ends; nothing happens at eval time either
++        self.active = False
++        # domain id per sample of the current batch, pushed in by the algorithm
++        # right before forward (the backbone only ever sees x). None = the
++        # module has no domain information and falls back to a free permutation.
++        self.domain = None
++
++    def extra_repr(self):
++        return f"p={self.p}, eps={self.eps}"
++
++    def _stats(self, x):
++        """Per-sample per-channel mean and std, shape [B, C, 1, 1]."""
++        mu = x.mean(dim=[2, 3], keepdim=True)
++        sig = (x.var(dim=[2, 3], keepdim=True) + self.eps).sqrt()
++        # detached as MixStyle does: the style is a target, not something to
++        # backprop into
++        return mu.detach(), sig.detach()
++
++    def _restyle(self, x_normed, mu, sig):
++        raise NotImplementedError
++
++    def _observe(self, mu, sig):
++        """Hook for subclasses that accumulate style statistics."""
++        pass
++
++    def forward(self, x):
++        if not self.training:
++            # never look at val/test batches: the test loader is the unseen
++            # target domain, and folding its statistics into a style bank would
++            # leak it into training
++            return x
++
++        mu, sig = self._stats(x)
++        self._observe(mu, sig)
++
++        if not self.active:
++            return x
++        if self.p < 1.0 and random.random() > self.p:
++            return x
++
++        return self._restyle((x - mu) / sig, mu, sig)
++
++
++class AdaINSwap(_AdaINBase):
++    """Hard replacement with another in-batch sample's style.
++
++    train_loader shuffles the five source domains together, so a free
++    permutation already pairs across domains ~74% of the time. When `domain` is
++    supplied the donor is restricted to a *different* domain, which takes that
++    to 100% and also removes the 1/B chance of a sample restyling itself (an
++    identity op).
++
++    The donor is drawn with replacement, so this is no longer a bijection: one
++    sample's style may be used twice and another not at all. That is fine for
++    augmentation, and enforcing a bijection under the domain constraint would
++    need a matching algorithm for no measurable benefit.
++    """
++
++    def _donor_index(self, batch_size, device):
++        d = self.domain
++        if d is None or d.numel() != batch_size:
++            # no usable domain labels (or a stale one from another batch size):
++            # fall back to the free permutation
++            return torch.randperm(batch_size, device=device)
++
++        d = d.to(device).view(-1)
++        # valid[i, j] = 1 iff j may donate its style to i
++        valid = (d.unsqueeze(0) != d.unsqueeze(1)).float()
++        # a sample whose whole batch is one domain has no donor; let it draw
++        # from anyone rather than dropping out of the augmentation
++        valid[valid.sum(dim=1) == 0] = 1.0
++        return torch.multinomial(valid, 1).squeeze(1)
++
++    def _restyle(self, x_normed, mu, sig):
++        perm = self._donor_index(x_normed.size(0), x_normed.device)
++        return x_normed * sig[perm] + mu[perm]
++
++
++class AdaINBank(_AdaINBase):
++    """Hard replacement with a style drawn from a global EMA style bank.
++
++    Tracks the mean and variance, across samples, of mu and of log sigma, per
++    channel. sigma lives in log space so the sample is positive by construction
++    and the distribution is symmetric multiplicatively - which is how camera
++    gain actually varies.
++
++    Channels are sampled independently (diagonal covariance). That is what lets
++    the bank produce styles no real domain has; it also means it can wander off
++    the manifold, so correlated sampling is the first knob to turn if this
++    underperforms AdaINSwap.
++    """
++
++    def __init__(self, num_channels, p=1.0, eps=1e-6, ema=0.99):
++        super().__init__(p=p, eps=eps)
++        self.ema = ema
++        shape = (1, num_channels, 1, 1)
++        # buffers, so they ride along in state_dict() / .cuda() / renew_model
++        self.register_buffer('mu_m', torch.zeros(shape))
++        self.register_buffer('mu_v', torch.zeros(shape))
++        self.register_buffer('ls_m', torch.zeros(shape))
++        self.register_buffer('ls_v', torch.zeros(shape))
++        # 0 until the first batch replaces the moments outright
++        self.register_buffer('seen', torch.zeros(1))
++
++    def extra_repr(self):
++        return f"p={self.p}, eps={self.eps}, ema={self.ema}, C={self.mu_m.size(1)}"
++
++    @torch.no_grad()
++    def _observe(self, mu, sig):
++        """EMA the moments of the style distribution.
++
++        Runs on every training batch, including during warmup, so the bank is
++        converged by the time `active` turns on. Only sampling is gated.
++        """
++        ls = sig.log()
++        # across the batch, keeping [1, C, 1, 1]
++        mu_m = mu.mean(dim=0, keepdim=True)
++        mu_v = mu.var(dim=0, unbiased=False, keepdim=True)
++        ls_m = ls.mean(dim=0, keepdim=True)
++        ls_v = ls.var(dim=0, unbiased=False, keepdim=True)
++
++        if self.seen.item() == 0:
++            self.mu_m.copy_(mu_m)
++            self.mu_v.copy_(mu_v)
++            self.ls_m.copy_(ls_m)
++            self.ls_v.copy_(ls_v)
++            self.seen.fill_(1)
++            return
++
++        m = self.ema
++        self.mu_m.mul_(m).add_(mu_m, alpha=1 - m)
++        self.mu_v.mul_(m).add_(mu_v, alpha=1 - m)
++        self.ls_m.mul_(m).add_(ls_m, alpha=1 - m)
++        self.ls_v.mul_(m).add_(ls_v, alpha=1 - m)
++
++    def _restyle(self, x_normed, mu, sig):
++        if self.seen.item() == 0:
++            return x_normed * sig + mu
++
++        shape = (x_normed.size(0),) + tuple(self.mu_m.shape[1:])
++        z_mu = torch.randn(shape, device=x_normed.device, dtype=x_normed.dtype)
++        z_ls = torch.randn(shape, device=x_normed.device, dtype=x_normed.dtype)
++
++        mu_new = self.mu_m + self.mu_v.clamp_min(0).sqrt() * z_mu
++        sig_new = (self.ls_m + self.ls_v.clamp_min(0).sqrt() * z_ls).exp()
++
++        return x_normed * sig_new + mu_new
++
++    def bank_summary(self):
++        """Scale check: what the bank will sample, vs what it observed."""
++        if self.seen.item() == 0:
++            return 'AdaINBank: uninitialized'
++        return ('AdaINBank[C={}]: mu {:.4f} +- {:.4f} | sigma {:.4f} '
++                '(x/ {:.4f} per log-sd)').format(
++                    self.mu_m.size(1),
++                    self.mu_m.mean().item(),
++                    self.mu_v.clamp_min(0).sqrt().mean().item(),
++                    self.ls_m.exp().mean().item(),
++                    self.ls_v.clamp_min(0).sqrt().mean().exp().item())
+diff --git a/modeling/adaptcj.py b/modeling/adaptcj.py
+new file mode 100644
+index 0000000..2004366
+--- /dev/null
++++ b/modeling/adaptcj.py
+@@ -0,0 +1,330 @@
++"""Per-sample ColorJitter with an adaptive strength alpha.
++
++Motivation. Dropping `ColorJitter(0.3,0.3,0.3,0.3) + RandomGrayscale` from the
++basic train transform moved last-epoch target AUC by -0.075 (FGADR) to +0.052
++(MESSIDOR) -- the largest single lever measured in this project, and the sign
++flips per target. One global photometric strength is therefore wrong for at
++least one of the six domains. This module makes the strength adaptive so we can
++test whether per-domain or per-sample tuning beats the uniform setting.
++
++    alpha in [0, 1]   ->   ColorJitter(0.6a, 0.6a, 0.6a, min(0.6a, 0.5))
++
++alpha = 0.5 reproduces the (0.3, 0.3, 0.3, 0.3) baseline exactly, so the uniform
++arm is the alpha == 0.5 special case of this one.
++
++Two pieces:
++
++`batch_color_jitter` -- torchvision's four ColorJitter ops, vectorized so every
++sample in the batch gets its own factor. Runs on the GPU inside update(),
++because the CPU dataloader workers run several batches ahead and cannot see a
++loss that has not been computed yet.
++
++`AlphaController` -- turns loss into alpha, following SapAugment: high loss ->
++weak augmentation, low loss -> strong.
++
++    Lhat = (L - L_min) / (L_max - L_min)      # min-max within the batch
++    alpha = 1 - Lhat
++
++Arm C feeds each domain's mean loss, arm D each sample's own loss. Same
++function, different input granularity -- that is the controlled contrast.
++"""
++import logging
++
++import torch
++from torchvision.transforms import _functional_tensor as _ft
++
++# adjust_hue's own RGB<->HSV helpers. Private, but this is the only way to match
++# torchvision bit-for-bit, and scripts/test_adaptcj.py asserts that parity -- so
++# a torchvision upgrade that moves them fails loudly rather than silently
++# changing the augmentation.
++_rgb2hsv, _hsv2rgb = _ft._rgb2hsv, _ft._hsv2rgb
++
++IMAGENET_MEAN = (0.485, 0.456, 0.406)
++IMAGENET_STD = (0.229, 0.224, 0.225)
++
++HUE_MAX = 0.5           # torchvision raises above this
++MODES = ('frozen', 'domain', 'sample')
++
++
++def _gray(img):
++    """[B,3,H,W] -> [B,1,H,W], the same luma weights torchvision uses."""
++    r, g, b = img.unbind(dim=-3)
++    return (0.2989 * r + 0.5870 * g + 0.1140 * b).unsqueeze(-3)
++
++
++def _blend(img, other, ratio):
++    # ratio broadcasts from [B,1,1,1]; torchvision's scalar _blend otherwise
++    return (ratio * img + (1.0 - ratio) * other).clamp(0.0, 1.0)
++
++
++def adjust_brightness(img, factor):
++    return _blend(img, torch.zeros_like(img), factor)
++
++
++def adjust_contrast(img, factor):
++    mean = _gray(img).mean(dim=(-3, -2, -1), keepdim=True)
++    return _blend(img, mean, factor)
++
++
++def adjust_saturation(img, factor):
++    return _blend(img, _gray(img), factor)
++
++
++def adjust_hue(img, factor):
++    hsv = _rgb2hsv(img)
++    h, s, v = hsv.unbind(dim=-3)
++    # factor is [B,1,1,1]; h is [B,H,W]
++    h = (h + factor.view(-1, 1, 1)) % 1.0
++    return _hsv2rgb(torch.stack((h, s, v), dim=-3)).clamp(0.0, 1.0)
++
++
++def _uniform(low, high, generator=None):
++    """Per-sample uniform draw. low/high are [B,1,1,1] tensors."""
++    u = torch.rand(low.shape, device=low.device, dtype=low.dtype,
++                   generator=generator)
++    return low + (high - low) * u
++
++
++def batch_color_jitter(img, alpha, scale=0.6, hue_max=HUE_MAX,
++                       generator=None, order=None):
++    """ColorJitter(scale*a, scale*a, scale*a, min(scale*a, hue_max)) per sample.
++
++    img:   [B,3,H,W] float in [0,1] (ToTensor output, NOT normalized -- PIL
++           ColorJitter works in [0,1] space and so must this)
++    alpha: [B] float in [0,1]
++
++    The four ops run in one random order per batch. torchvision randomizes the
++    order per image; the frozen-alpha control arm is run through this same code
++    path, so that difference is held constant and cannot be mistaken for an
++    effect of adaptivity.
++
++    Returns (jittered, clamped) where `clamped` counts samples whose hue term
++    hit the torchvision ceiling -- if that fires often, the alpha range is
++    mis-set.
++    """
++    if img.dim() != 4 or img.size(1) != 3:
++        raise ValueError('expected [B,3,H,W], got {}'.format(tuple(img.shape)))
++
++    a = alpha.to(img.device, img.dtype).clamp(0.0, 1.0).view(-1, 1, 1, 1)
++    x = a * scale                       # b/c/s half-width, [B,1,1,1]
++    h = x.clamp(max=hue_max)            # hue is capped at 0.5 by torchvision
++    clamped = int((x > hue_max + 1e-12).sum().item())
++
++    one = torch.ones_like(x)
++    bf = _uniform((one - x).clamp(min=0.0), one + x, generator)
++    cf = _uniform((one - x).clamp(min=0.0), one + x, generator)
++    sf = _uniform((one - x).clamp(min=0.0), one + x, generator)
++    hf = _uniform(-h, h, generator)
++
++    ops = (lambda t: adjust_brightness(t, bf),
++           lambda t: adjust_contrast(t, cf),
++           lambda t: adjust_saturation(t, sf),
++           lambda t: adjust_hue(t, hf))
++
++    if order is None:
++        order = torch.randperm(4, generator=generator).tolist()
++    for i in order:
++        img = ops[i](img)
++    return img, clamped
++
++
++class Normalize(torch.nn.Module):
++    """ImageNet normalization, applied on the GPU after the jitter.
++
++    Same split GDRNet already uses: get_pre_FundusAug omits normalize and
++    post_aug2 applies it inside update().
++    """
++
++    def __init__(self, mean=IMAGENET_MEAN, std=IMAGENET_STD):
++        super(Normalize, self).__init__()
++        self.register_buffer('mean', torch.tensor(mean).view(1, 3, 1, 1))
++        self.register_buffer('std', torch.tensor(std).view(1, 3, 1, 1))
++
++    def forward(self, img):
++        return (img - self.mean) / self.std
++
++
++class AlphaController(torch.nn.Module):
++    """Loss -> alpha, in one of three modes.
++
++    The circularity (alpha is needed before the forward pass, loss only exists
++    after it) is broken with a *previous-epoch loss bank*: one EMA scalar per
++    training sample, keyed by the dataset index, written at the end of every
++    step and read at the start of the next one. Costs one float per image and no
++    extra forward passes; the price is one epoch of staleness.
++
++    Arm C keeps a second EMA, on alpha_d itself. BATCH_SIZE is 16, so a batch
++    holds ~0.9 (IDRID) to ~6.2 (APTOS) samples of any given domain and IDRID is
++    absent from 41% of batches outright -- the per-batch domain mean is far too
++    noisy to use raw.
++    """
++
++    def __init__(self, num_samples, num_domains, mode='frozen', warmup=10,
++                 ema=0.9, scale=0.6, hue_max=HUE_MAX):
++        super(AlphaController, self).__init__()
++        if mode not in MODES:
++            raise ValueError('mode must be one of {}, got {}'.format(MODES, mode))
++        self.mode = mode
++        self.warmup = warmup
++        self.ema = ema
++        self.scale = scale
++        self.hue_max = hue_max
++        self.num_domains = num_domains
++
++        # loss bank: value + a written-yet flag, so epoch 1 (nothing recorded)
++        # is distinguishable from a genuine loss of 0
++        self.register_buffer('bank', torch.zeros(num_samples))
++        self.register_buffer('seen', torch.zeros(num_samples, dtype=torch.bool))
++        # which domain each sample belongs to, filled in as they are observed;
++        # only used for the per-domain loss report
++        self.register_buffer('domain_of', torch.full((num_samples,), -1,
++                                                     dtype=torch.long))
++        # arm C's persistent per-domain alpha, neutral until evidence arrives
++        self.register_buffer('alpha_d', torch.full((num_domains,), 0.5))
++
++        self.reset_counters()
++
++    def reset_counters(self):
++        self._n_batch = 0
++        self._n_fallback = 0     # batches that fell back to a flat 0.5
++        self._n_clamp = 0        # samples whose hue term hit the ceiling
++        self._alpha_sum = None   # running histogram material for arm D
++        self._alpha_hist = []
++
++    # -- alpha ------------------------------------------------------------
++    @staticmethod
++    def _minmax_alpha(loss):
++        """alpha = 1 - (L - Lmin)/(Lmax - Lmin), or None if the batch is flat."""
++        lo, hi = loss.min(), loss.max()
++        if not torch.isfinite(lo) or (hi - lo) <= 1e-12:
++            return None
++        return 1.0 - (loss - lo) / (hi - lo)
++
++    def alpha(self, img_index, domain, epoch):
++        """Per-sample alpha for the *current* batch. epoch is 1-based."""
++        n = img_index.numel()
++        device = img_index.device
++        flat = torch.full((n,), 0.5, device=device)
++        self._n_batch += 1
++
++        if self.mode == 'frozen' or epoch <= self.warmup:
++            # warm start: the loss bank is not yet informative, and every arm
++            # shares the same first `warmup` epochs
++            self._record(flat)
++            return flat
++
++        idx = img_index.long()
++        seen = self.seen[idx]
++        loss = self.bank[idx]
++
++        if self.mode == 'sample':
++            a = flat.clone()
++            if int(seen.sum()) >= 2:
++                sub = self._minmax_alpha(loss[seen])
++                if sub is not None:
++                    a[seen] = sub
++                else:
++                    self._n_fallback += 1
++            else:
++                self._n_fallback += 1
++            self._record(a)
++            return a
++
++        # mode == 'domain': mean bank loss per domain present in this batch,
++        # min-max across those domains, then EMA into the persistent alpha_d
++        d = domain.long()
++        present, means = [], []
++        for k in range(self.num_domains):
++            m = (d == k) & seen
++            if int(m.sum()) > 0:
++                present.append(k)
++                means.append(loss[m].mean())
++        if len(present) >= 2:
++            raw = self._minmax_alpha(torch.stack(means))
++            if raw is None:
++                self._n_fallback += 1
++            else:
++                keys = torch.tensor(present, device=self.alpha_d.device)
++                cur = self.alpha_d[keys]
++                self.alpha_d[keys] = self.ema * cur + (1.0 - self.ema) * raw.to(cur.device)
++        else:
++            # a single domain (or none) carries no ranking information; leave
++            # alpha_d where it is rather than nudging it toward an arbitrary value
++            self._n_fallback += 1
++
++        a = self.alpha_d.to(device)[d]
++        self._record(a)
++        return a
++
++    # -- loss bank --------------------------------------------------------
++    @torch.no_grad()
++    def observe(self, img_index, loss_i, domain=None):
++        """EMA the per-sample losses into the bank at the end of a step."""
++        idx = img_index.long().to(self.bank.device)
++        val = loss_i.detach().float().to(self.bank.device)
++        old = self.bank[idx]
++        fresh = ~self.seen[idx]
++        new = self.ema * old + (1.0 - self.ema) * val
++        # first sighting: take the loss as-is instead of EMA-ing toward it from
++        # the 0 initializer, which would take ~20 epochs to shake off
++        self.bank[idx] = torch.where(fresh, val, new)
++        self.seen[idx] = True
++        if domain is not None:
++            self.domain_of[idx] = domain.detach().long().to(self.bank.device)
++
++    def note_clamped(self, count):
++        self._n_clamp += count
++
++    def _record(self, a):
++        self._alpha_hist.append(a.detach().float().cpu())
++
++    # -- logging ----------------------------------------------------------
++    def summary(self, domain_names=None):
++        """One block per VAL_EPOCH. Read this before reading the metric: if
++        alpha saturated, or never moved, the run says nothing about adaptivity
++        whatever its AUC."""
++        lines = ['[alpha] mode={} batches={} fallback={} hue_clamped={} '
++                 'bank_unwritten={}/{}'.format(
++                     self.mode, self._n_batch, self._n_fallback, self._n_clamp,
++                     int((~self.seen).sum()), self.seen.numel())]
++
++        if self._alpha_hist:
++            a = torch.cat(self._alpha_hist)
++            q = torch.quantile(a, torch.tensor([0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]))
++            lines.append('[alpha] mean={:.3f} std={:.3f} '
++                         'deciles(min,10,25,50,75,90,max)={}'.format(
++                             a.mean().item(), a.std().item(),
++                             ' '.join('{:.3f}'.format(v) for v in q.tolist())))
++            # batch min-max pins exactly one sample per batch at each end by
++            # construction, so only an excess over that is informative
++            lines.append('[alpha] frac<0.05={:.3f} frac>0.95={:.3f}'.format(
++                (a < 0.05).float().mean().item(),
++                (a > 0.95).float().mean().item()))
++
++        if self.mode == 'domain':
++            names = domain_names or ['d{}'.format(k) for k in range(self.num_domains)]
++            per_dom = []
++            for k, nm in enumerate(names):
++                per_dom.append('{}={:.3f}'.format(nm, self.alpha_d[k].item()))
++            lines.append('[alpha_d] ' + ' '.join(per_dom))
++
++        return '\n'.join(lines)
++
++    def domain_loss_summary(self, domain_names=None):
++        """Mean bank loss per domain -- the input alpha_d is computed from."""
++        names = domain_names or ['d{}'.format(k) for k in range(self.num_domains)]
++        out = []
++        for k, nm in enumerate(names):
++            m = (self.domain_of == k) & self.seen
++            out.append('{}={:.4f}(n={})'.format(
++                nm, self.bank[m].mean().item() if int(m.sum()) else float('nan'),
++                int(m.sum())))
++        return '[bank] ' + ' '.join(out)
++
++
++def log_summary(ctrl, domain_names=None):
++    """Emit the alpha block and reset the per-window counters."""
++    logging.info(ctrl.summary(domain_names))
++    if ctrl.mode != 'frozen':
++        logging.info(ctrl.domain_loss_summary(domain_names))
++    ctrl.reset_counters()
+diff --git a/modeling/clustercj.py b/modeling/clustercj.py
+new file mode 100644
+index 0000000..45e82fd
+--- /dev/null
++++ b/modeling/clustercj.py
+@@ -0,0 +1,170 @@
++"""ColorJitter strength conditioned on an image's own colour, not its domain.
++
++Why not the domain. Three ways of making the strength per-domain have now come
++back null: per-sample loss-adaptive alpha, a static per-domain rule read off the
++colour histogram, and a bilevel-learned per-domain alpha whose value ended up
++encoding the *run* rather than the domain (across/within spread 0.80). The
++measured reason is upstream of all three -- the domain label does not cut the
++colour variation. Within-domain colour spread exceeds between-domain spread on
++every axis, so "per-domain" was never a tight grouping to begin with.
++
++So group by colour. KMeans on each image's own (luma_mean, luma_std,
++chroma_mean) -- exactly the three quantities ColorJitter's brightness /
++contrast / saturation scale -- standardized, k=5, fit on the five SOURCE
++domains only. Measured over 11,357 images (scripts/make_colorclusters.py):
++
++    within-group colour spread / ungrouped spread
++        by domain   86%          by colour   57%      (1.51x tighter)
++
++    ARI(cluster, domain) 0.14, 3.8 of 6 domains per cluster
++        -- clusters cut across domains; not domains rediscovered
++
++    NMI(cluster, DR grade) 0.019  vs  NMI(domain, DR grade) 0.096
++        -- 5x less entangled with the label than the domain is, so varying
++           augmentation per cluster is less likely to teach a grade shortcut
++
++    implied half-width, max/min across groups   bright  contr  satur
++        by domain                                1.54x  1.41x  1.57x
++        by colour                                1.90x  1.60x  3.17x
++
++The last row is what makes this worth a run: colour groups genuinely disagree
++about how much jitter they want, and they disagree most on saturation -- the
++one axis that carried any domain identity in the MetaCJ trajectory (0.61 vs
++0.93/0.91) and the axis of its single reproducible signal.
++
++Two modes, and the control arm is the load-bearing part:
++
++  cluster   image i in cluster c gets half-widths widths[c] (its own group's
++            spread), so the augmentation covers what that colour group actually
++            varies over
++  uniform   every image gets the SIZE-WEIGHTED MEAN of those same widths
++
++`uniform` -- not the 0.3 baseline -- is the comparison. Every cluster's widths
++come out *below* the all-source widths (0.20-0.72 vs 0.45/0.69/0.58), because
++conditioning on colour is what tightens the group. Comparing `cluster` to a 0.3
++run would therefore confound conditioning with a plain reduction in strength,
++and weaker augmentation already helps 5 of 6 targets on its own
++(ERM_nocj vs ERM). Matching the mean strength leaves conditioning as the only
++difference.
++
++Hue is absent from both arms: dropping it beat the original transform on 6/6
++targets and its between-domain gap is 200-470x smaller than CJ(0.3) injects.
++That question is closed; this module reuses meta_color_jitter, which has three
++axes for that reason.
++"""
++import logging
++import os
++
++import numpy as np
++import torch
++
++from .metacj import meta_color_jitter, AXES, NUM_AXES
++
++MODES = ('cluster', 'uniform')
++
++
++class ClusterAssignment(torch.nn.Module):
++    """Path -> colour cluster -> [3] half-widths, for one target domain.
++
++    Keyed by image path rather than by row index. The clustering is fit offline
++    from a stats file that stores no paths, and the dataset builds its own list
++    from the same split files; those two orders agree today, but an index-keyed
++    map would mislabel every image with no error if they ever stopped agreeing.
++    A path key turns that into a KeyError at construction instead.
++    """
++
++    def __init__(self, npz_path, data_paths, mode='cluster', dataset_dir=None):
++        super(ClusterAssignment, self).__init__()
++        if mode not in MODES:
++            raise ValueError('mode must be one of {}, got {}'.format(MODES, mode))
++        self.mode = mode
++        self.npz_path = npz_path
++
++        d = np.load(npz_path, allow_pickle=True)
++        widths = torch.tensor(d['widths'], dtype=torch.float32)   # [k, 3]
++        if widths.size(1) != NUM_AXES:
++            raise ValueError('widths has {} axes, expected {}'.format(
++                widths.size(1), NUM_AXES))
++        lut = {p: int(c) for p, c in zip(d['paths'].tolist(), d['cluster'].tolist())}
++
++        # the dataset holds absolute paths; the clustering holds split-file
++        # relative ones. Strip the shared prefix rather than matching on a
++        # basename, which is not unique across domains.
++        rel = [self._rel(p, dataset_dir) for p in data_paths]
++        missing = [p for p in rel if p not in lut]
++        if missing:
++            raise KeyError(
++                '{} of {} training images have no cluster assignment '
++                '(first: {}). Re-run scripts/make_colorclusters.py -- the '
++                'splits have changed since it was written.'.format(
++                    len(missing), len(rel), missing[0]))
++
++        assign = torch.tensor([lut[p] for p in rel], dtype=torch.long)
++        counts = torch.bincount(assign, minlength=widths.size(0)).float()
++
++        # size-weighted mean over the images actually in THIS run's train
++        # split, so `uniform` matches `cluster`'s mean strength exactly rather
++        # than approximately
++        mean_w = (widths * counts.unsqueeze(1)).sum(0) / counts.sum()
++
++        self.register_buffer('assign', assign)
++        self.register_buffer('widths', widths)
++        self.register_buffer('counts', counts)
++        self.register_buffer('mean_w', mean_w)
++
++        logging.info('[cluster] {} k={} mode={} n={} counts={}'.format(
++            os.path.basename(npz_path), widths.size(0), mode, len(rel),
++            counts.long().tolist()))
++        for j in range(widths.size(0)):
++            logging.info('[cluster] c{} n={:5d} '.format(j, int(counts[j]))
++                         + ' '.join('{}={:.3f}'.format(a, widths[j, i].item())
++                                    for i, a in enumerate(AXES)))
++        logging.info('[cluster] size-weighted mean (the uniform arm) '
++                     + ' '.join('{}={:.3f}'.format(a, mean_w[i].item())
++                                for i, a in enumerate(AXES)))
++
++    @staticmethod
++    def _rel(path, dataset_dir):
++        if dataset_dir and path.startswith(dataset_dir):
++            return path[len(dataset_dir):].lstrip('/')
++        return path
++
++    def per_sample(self, img_index):
++        """[B] dataset indices -> [B,3] half-widths."""
++        if self.mode == 'uniform':
++            return self.mean_w.to(img_index.device).expand(img_index.numel(), NUM_AXES)
++        c = self.assign.to(img_index.device)[img_index.long()]
++        return self.widths.to(img_index.device)[c]
++
++    def cluster_of(self, img_index):
++        return self.assign.to(img_index.device)[img_index.long()]
++
++
++class ClusterCounter(object):
++    """Which clusters were actually seen, per epoch.
++
++    A cluster that never appears means the strength assigned to it was never
++    used, and a run where one cluster dominates is a uniform run wearing a
++    different name -- either way the log has to show it before the AUC is read.
++    """
++
++    def __init__(self, k):
++        self.k = k
++        self.reset()
++
++    def reset(self):
++        self._seen = torch.zeros(self.k)
++        self._n = 0
++
++    def observe(self, clusters):
++        self._seen += torch.bincount(clusters.detach().cpu(),
++                                     minlength=self.k).float()
++        self._n += clusters.numel()
++
++    def summary(self):
++        if self._n == 0:
++            return '[cluster] no samples this window'
++        frac = self._seen / self._n
++        return '[cluster] seen n={} frac={}'.format(
++            self._n, ' '.join('c{}={:.3f}'.format(j, frac[j].item())
++                              for j in range(self.k)))
 diff --git a/modeling/losses.py b/modeling/losses.py
 index a2dcabf..d43644a 100644
 --- a/modeling/losses.py
@@ -1931,6 +2749,252 @@ index a2dcabf..d43644a 100644
  
          loss = (1 - self.alpha) * loss_sup + self.alpha * loss_unsup / self.scaling_factor
  
+diff --git a/modeling/metacj.py b/modeling/metacj.py
+new file mode 100644
+index 0000000..06aa5d6
+--- /dev/null
++++ b/modeling/metacj.py
+@@ -0,0 +1,240 @@
++"""Bilevel-learned ColorJitter strength, one alpha per source domain per axis.
++
++Where this comes from. Per-image FOV colour statistics over all 11,357
++train+crossval images (scripts/colorstats.py) showed ColorJitter's hue term is
++200-470x the entire between-source-domain hue gap, whichever five domains you
++measure; dropping that one axis beat the original transform on 6/6 targets.
++That settles hue. It does *not* settle brightness / contrast / saturation,
++whose source-only gaps imply half-widths of 0.05-0.09, 0.32-0.46 and 0.25-0.40
++-- the same order as the 0.3 in use, so no hand-set value is obviously right.
++
++The same analysis also showed why a *static* per-domain rule cannot work here:
++the six leave-one-out source sets share four of five domains, so the statistic
++they imply varies by only 1.45-2.30x, and that variation does not correlate
++with which target actually gained (|r| <= 0.54, n=6, signs disagreeing). If the
++strength is to be per-domain, it has to be learned from the task loss, not read
++off a colour histogram.
++
++Hence this module: alpha is a [num_domains, 3] parameter (brightness, contrast,
++saturation), initialized to 0.3 -- exactly the `nohue` arm -- and trained
++*inside the single training run* by a leave-one-source-domain-out meta step:
++
++    hold out one source domain as a pseudo target
++    augment the other four with their own alpha, take a VIRTUAL sgd step
++    score the pseudo target, unaugmented, under those virtual weights
++    push alpha down that gradient
++
++alpha reaches the outer loss only through the virtual weights, so the inner
++step must keep its graph (`create_graph=True`). With 15 scalars to differentiate
++that costs 2.66 GiB peak vs ERM's 1.43 at BATCH_SIZE 16 (measured, A6000) --
++comfortably inside the card, so the batch size stays equal to every baseline
++and a last-layer-only approximation is not needed.
++
++Two things to watch in the logs, both of which invalidate the run's AUC if they
++fire, and both of which are the actual result if they do:
++
++  * alpha never leaves 0.3 -> lr_alpha is wrong, the method was never tested
++  * the five domains' alphas stay on top of each other -> per-domain adaptation
++    has nothing to find, consistent with the 1.45-2.30x static spread above
++
++A third, subtler bias is inherent to the objective and cannot be tuned away:
++the outer loss scores a *single* sgd step, while augmentation mostly pays off
++over many. A one-step meta-gradient may therefore prefer weaker augmentation
++than a full run would. The alpha trajectory is what tells us whether that
++happened, which is why it is logged every epoch rather than only at the end.
++
++Why alpha updates once per EPOCH, not once per batch. The per-batch meta
++gradient was measured directly (scripts/graddiag.py, 600 steps with alpha
++frozen at 0.3 so the distribution is sampled at a fixed point rather than
++along a trajectory):
++
++    |mean grad| / mean|grad| = 0.065        94% of each step is noise
++    sign agreement with the mean = 38-43%   below half: the distribution is
++                                            heavy-tailed, so most steps point
++                                            *against* their own mean
++    entries with |t| > 2: 2 of 15           ~0.7 expected by chance at n=600
++
++Adam's step is ~lr regardless of gradient magnitude, so it does not average
++that noise away -- it amplifies it into a random walk of lr*sqrt(N). Over the
++~34,000 post-warmup batches of a real run that walk covers the whole [0, 0.6]
++range at any lr worth using, and the per-domain separation it produces is
++indistinguishable from learning. Lowering lr only makes the walk slower.
++
++Averaging a full epoch of meta gradients before stepping cuts the noise by
++sqrt(485) = 22x, which puts the measured signal ratio at ~1.4 -- the first
++setting in which the signal exceeds the noise. It also drops the run to ~70
++meta steps, so lr_alpha must be large enough to matter at that count.
++
++No kornia: `adjust_brightness/contrast/saturation` in modeling/adaptcj.py are
++already pure-torch and differentiate w.r.t. their factor (verified in
++scripts/test_metacj.py), and they are asserted bit-equal to torchvision by
++scripts/test_adaptcj.py. Reusing them keeps this arm on the same jitter code
++path as the AdaptCJ arms.
++"""
++import logging
++
++import torch
++
++from .adaptcj import (adjust_brightness, adjust_contrast, adjust_saturation,
++                      Normalize)
++
++AXES = ('brightness', 'contrast', 'saturation')
++NUM_AXES = len(AXES)
++
++
++def meta_color_jitter(img, alpha_per_sample, generator=None, order=None):
++    """ColorJitter(b, c, s) with a per-sample, differentiable half-width.
++
++    img:               [B,3,H,W] float in [0,1] -- NOT normalized, exactly as
++                       PIL ColorJitter sees it. Normalization happens after.
++    alpha_per_sample:  [B,3] half-widths, may require grad.
++
++    torchvision draws its factor f ~ U[1-x, 1+x]. Written as f = 1 + x*eps with
++    eps ~ U[-1,1] that is the same distribution, but now the randomness sits in
++    eps -- which carries no gradient -- and the learnable alpha only scales it.
++    So alpha = 0.3 reproduces ColorJitter(0.3, 0.3, 0.3) exactly, and d(out)/d(alpha)
++    is well defined.
++
++    Returns the jittered batch. The op order is one random permutation per
++    batch; torchvision permutes per image, and the fixed-alpha control arm runs
++    through this same function, so that difference is held constant.
++    """
++    if img.dim() != 4 or img.size(1) != 3:
++        raise ValueError('expected [B,3,H,W], got {}'.format(tuple(img.shape)))
++    if alpha_per_sample.dim() != 2 or alpha_per_sample.size(1) != NUM_AXES:
++        raise ValueError('expected alpha [B,{}], got {}'.format(
++            NUM_AXES, tuple(alpha_per_sample.shape)))
++
++    a = alpha_per_sample.to(img.dtype)
++    eps = torch.rand(a.shape, device=a.device, dtype=a.dtype,
++                     generator=generator) * 2.0 - 1.0
++    # [B,3] -> three [B,1,1,1] factors, clamped at 0 like torchvision's range
++    f = (1.0 + a * eps).clamp(min=0.0)
++    bf, cf, sf = (f[:, i].view(-1, 1, 1, 1) for i in range(NUM_AXES))
++
++    ops = (lambda t: adjust_brightness(t, bf),
++           lambda t: adjust_contrast(t, cf),
++           lambda t: adjust_saturation(t, sf))
++    if order is None:
++        order = torch.randperm(NUM_AXES, generator=generator).tolist()
++    for i in order:
++        img = ops[i](img)
++    return img
++
++
++class MetaAlpha(torch.nn.Module):
++    """The [num_domains, 3] strength parameter, its optimizer, and its log.
++
++    Held here rather than on the algorithm so the whole readout -- current
++    value, per-epoch trajectory, gradient norms, clamp hits -- saves and
++    reloads as one state_dict next to the weights.
++    """
++
++    def __init__(self, num_domains, init=0.3, lr=1e-2, lo=0.0, hi=0.6,
++                 domain_names=None):
++        super(MetaAlpha, self).__init__()
++        self.alpha = torch.nn.Parameter(
++            torch.full((num_domains, NUM_AXES), float(init)))
++        self.lo, self.hi = float(lo), float(hi)
++        self.num_domains = num_domains
++        self.domain_names = list(domain_names) if domain_names else [
++            'd{}'.format(i) for i in range(num_domains)]
++        # SGD with momentum, not Adam. Adam normalizes by the gradient's own
++        # magnitude, so a zero-mean gradient still moves alpha by ~lr every
++        # step; with a measured signal ratio of 0.065 that is a random walk
++        # dressed as learning. Plain SGD's step is proportional to the
++        # gradient, so opposing noise cancels and only a consistent direction
++        # accumulates -- which is the entire question this arm asks.
++        self.opt = torch.optim.SGD([self.alpha], lr=lr, momentum=0.9)
++        # [epoch, num_domains, 3] trajectory, appended once per epoch
++        self.register_buffer('trajectory',
++                             torch.full((1, num_domains, NUM_AXES), float(init)))
++        self.reset_counters()
++
++    def reset_counters(self):
++        self._n_step = 0        # alpha updates applied this epoch
++        self._n_acc = 0         # meta gradients accumulated this epoch
++        self._n_skip = 0        # batches skipped for want of a usable split
++        self._n_clamp = 0       # alpha entries pushed back inside [lo, hi]
++        self._gnorm = []        # |d(outer)/d(alpha)| per accumulated gradient
++        self._ptrg = torch.zeros(self.num_domains)   # pseudo-target picks
++        self._accum = None      # running sum of this epoch's meta gradients
++
++    def per_sample(self, domain):
++        """[B] domain ids -> [B,3] half-widths, differentiable w.r.t. alpha."""
++        return self.alpha.to(domain.device)[domain.long()]
++
++    def accumulate(self, grad):
++        """Add one batch's meta gradient to the epoch's running sum.
++
++        Nothing moves until flush(). See the module docstring: a single batch's
++        gradient is 94% noise, and applying it immediately turns alpha into a
++        random walk whichever optimizer or lr is used.
++        """
++        g = grad.detach().cpu()
++        self._accum = g.clone() if self._accum is None else self._accum + g
++        self._n_acc += 1
++        self._gnorm.append(float(g.norm()))
++
++    def flush(self):
++        """Apply the epoch's mean meta gradient as one step. No-op if empty."""
++        if self._accum is None or self._n_acc == 0:
++            return False
++        self.step(self._accum / self._n_acc)
++        self._accum = None
++        return True
++
++    def step(self, grad):
++        """Apply one optimizer step from an externally computed gradient."""
++        self.opt.zero_grad(set_to_none=True)
++        self.alpha.grad = grad.to(self.alpha.device).to(self.alpha.dtype)
++        self.opt.step()
++        with torch.no_grad():
++            before = self.alpha.detach().clone()
++            self.alpha.clamp_(self.lo, self.hi)
++            self._n_clamp += int((self.alpha != before).sum())
++        self._n_step += 1
++
++    def note_skip(self):
++        self._n_skip += 1
++
++    def note_pseudo_target(self, d):
++        self._ptrg[d] += 1
++
++    # -- logging ----------------------------------------------------------
++    def end_epoch(self):
++        with torch.no_grad():
++            # .cuda() on the algorithm moves registered buffers, and the
++            # trajectory is a log rather than something the model computes with
++            self.trajectory = torch.cat(
++                [self.trajectory.cpu(), self.alpha.detach().cpu().unsqueeze(0)],
++                0)
++
++    def summary(self):
++        """Read this before the AUC. A run whose alpha never moved, or whose
++        five domains never separated, has not tested per-domain adaptation
++        whatever it scored."""
++        a = self.alpha.detach().cpu()
++        g = sum(self._gnorm) / len(self._gnorm) if self._gnorm else 0.0
++        lines = ['[alpha] steps={} accum={} skipped={} clamped={} '
++                 'mean|grad|={:.2e}'.format(self._n_step, self._n_acc,
++                                            self._n_skip, self._n_clamp, g)]
++        lines.append('[alpha] {:10s}{}'.format(
++            '', ''.join('{:>13s}'.format(x) for x in AXES)))
++        for i, name in enumerate(self.domain_names):
++            lines.append('[alpha] {:10s}'.format(name)
++                         + ''.join('{:>13.4f}'.format(v) for v in a[i].tolist())
++                         + '   ptrg={}'.format(int(self._ptrg[i])))
++        # spread across domains is the whole question: if these are ~0 the
++        # per-domain granularity found nothing, and one global alpha would do
++        lines.append('[alpha] between-domain std'
++                     + ''.join('{:>13.4f}'.format(v)
++                               for v in a.std(dim=0).tolist()))
++        drift = (a - self.trajectory[0].cpu()).abs().mean().item()
++        lines.append('[alpha] mean |drift| from init = {:.4f}'.format(drift))
++        return '\n'.join(lines)
++
++
++def log_summary(meta):
++    for line in meta.summary().split('\n'):
++        logging.info(line)
 diff --git a/modeling/model_manager.py b/modeling/model_manager.py
 index 4dddd0b..6e1a4ad 100644
 --- a/modeling/model_manager.py
@@ -2003,6 +3067,127 @@ index 4dddd0b..6e1a4ad 100644
  def get_classifier(out_feature_size, cfg):
      return torch.nn.Linear(out_feature_size, cfg.DATASET.NUM_CLASSES)
 \ No newline at end of file
+diff --git a/modeling/ndcl.py b/modeling/ndcl.py
+new file mode 100644
+index 0000000..2d4566d
+--- /dev/null
++++ b/modeling/ndcl.py
+@@ -0,0 +1,115 @@
++"""NDCL's negative-dominant contrastive term, on the prediction space.
++
++From "Negatives-Dominant Contrastive Learning for Generalization in
++Imbalanced Domains" (arXiv 2601.21999), Eq. 1:
++
++    L_con = sum_i -log { (1/|N(i)|) * sum_{n in N(i)} (1 - s(p_i, p_n))
++                         / sum_{a in A(i)} (1 - s(p_i, p_a)) }
++
++    N(i) = negatives, the complement of the anchor's class
++    A(i) = I \ {i}, EVERYTHING in the batch but the anchor -- POSITIVES TOO
++
++s is cosine similarity on the softmax output p, so this lives in the
++prediction space, exactly as the paper applies it.
++
++WHY THE DENOMINATOR IS THE WHOLE POINT
++
++This project already ran a term that looks almost identical and lost 1/6
++(see [[wneg-null-space-already-open]]). The algebra says the two differ by
++exactly two things -- verified numerically to 2.4e-07:
++
++    NDCL  ==  WNEG_uniform  +  log(Z)        Z = sum_{a in A(i)} (1 - s)
++
++i.e. (1) NDCL drops WNEG's |y_i - y_j| weighting, and (2) NDCL adds
+++log(Z), where Z ranges over positives as well as negatives.
++
++That second term is the attraction. L = -log(numer) + log(Z), so
++minimizing L minimizes log(Z), i.e. drives Z = sum_{a}(1 - s) DOWN. Z
++contains (1 - s_pos), and pushing (1 - s_pos) down is pulling positives
++TOGETHER. (It pulls on negatives too, but -log(numer) pushes those apart
++harder, so the net on negatives is still repulsion -- see the measured
++step below.) The paper derives this explicitly:
++
++    dL/dp_i = (1/Z_i)[ -sum_{p in P(i)} grad s(p_i,p_p)
++                       + sum_{n in N(i)} grad s(p_i,p_n) * A ]
++    A = sum_{p in P(i)} (1-s_pos) / sum_{n in N(i)} (1-s_neg)
++
++The first term carries a MINUS: attraction on positives, with no explicit
++positive term in the numerator. Measured here, one gradient step:
++
++    WNEG:  d(sim_pos) = -0.000726    d(sim_neg) = -0.001286
++    NDCL:  d(sim_pos) = +0.000249    d(sim_neg) = -0.000059
++
++Opposite sign on positives. WNEG's same-grade pairs carry w = |dy| = 0 and
++therefore get EXACTLY zero gradient, which is why sim_pos fell 0.985 ->
++0.80 by epoch 30 at alpha = 0.8. This form does not have that failure mode
++-- it is structurally self-correcting on positives.
++
++That difference is also why this runs on the ONE-HOT bases (ERM, GDRNet)
++rather than on SoftCE. PCOL died because one-hot CE collapses the
++prediction space (cos at |dy|=1: 0.38 at ep10 -> 0.011 at ep100) and no
++lambda could move it. But PCOL had no attraction term to resist the
++collapse; this does. Whether that is enough is the experiment, not an
++assumption -- and sim_pos/sim_neg are logged every epoch so a collapse is
++visible immediately rather than inferred from a flat metric.
++
++NOTE ON ORDER: this term is NOT ordinal. It pushes every negative equally,
++whatever the grade gap. That is deliberate and is the contrast against
++WNEG, which pushed proportionally to |dy| and lost. What the paper's own
++objective adds on top (re-weighted CE, prototype alignment, mixup hard
++negatives) is NOT included here -- one change at a time, so a result here
++is attributable to L_con alone and to nothing else.
++"""
++import torch
++import torch.nn.functional as F
++
++EPS = 1e-8
++
++
++def ndcl_from_sim(sim, labels):
++    """L_con from a precomputed cosine-similarity matrix.
++
++    Anchors with no negative in the batch (every sample the same class)
++    are dropped rather than clamped: their ratio is undefined, and a
++    fallback value would silently average into the epoch statistics.
++    """
++    b = sim.size(0)
++    eye = torch.eye(b, dtype=torch.bool, device=sim.device)
++    same = labels[:, None] == labels[None, :]
++
++    neg = (~same) & (~eye)          # N(i)
++    off = ~eye                      # A(i) = I \ {i}, positives included
++    pos = same & (~eye)             # P(i), for logging only
++
++    dis = 1.0 - sim
++    n_cnt = neg.sum(dim=1)
++    valid = n_cnt > 0
++
++    if int(valid.sum()) == 0:
++        loss = sim.sum() * 0.0
++    else:
++        # numerator: (1/|N(i)|) * sum_{n in N(i)} (1 - s)
++        numer = (dis * neg).sum(dim=1) / n_cnt.clamp(min=1)
++        # denominator Z: sum over A(i) -- this is what carries the attraction
++        denom = (dis * off).sum(dim=1)
++        loss = -(torch.log(numer[valid] + EPS)
++                 - torch.log(denom[valid] + EPS)).mean()
++
++    with torch.no_grad():
++        stats = {
++            'sim_pos': float(sim[pos].mean()) if int(pos.sum()) else float('nan'),
++            'sim_neg': float(sim[neg].mean()) if int(neg.sum()) else float('nan'),
++            # Z itself: if the space collapses, every (1-s) -> 0 and Z -> 0,
++            # which is the one number that says the term has nothing left to
++            # act on. Watch it alongside sim_pos.
++            'z': float((dis * off).sum(dim=1)[valid].mean())
++            if int(valid.sum()) else float('nan'),
++            'no_neg': int((~valid).sum()),
++        }
++    return loss, stats
++
++
++def ndcl_loss(probs, labels):
++    """L_con on softmax outputs. probs: [B, C] post-softmax, labels: [B]."""
++    p = F.normalize(probs, dim=1, eps=EPS)
++    return ndcl_from_sim(p @ p.t(), labels)
 diff --git a/modeling/nets.py b/modeling/nets.py
 index 2af3960..20f43b8 100644
 --- a/modeling/nets.py
@@ -2101,6 +3286,215 @@ index 2af3960..20f43b8 100644
 +        f = self.backbone.featuremaps(x)
 +        v = self.global_avgpool(f)
 +        return f, v.view(v.size(0), -1)
+diff --git a/modeling/pcol.py b/modeling/pcol.py
+new file mode 100644
+index 0000000..83c5df0
+--- /dev/null
++++ b/modeling/pcol.py
+@@ -0,0 +1,203 @@
++"""Ordinal supervised contrastive loss on the 5-d PREDICTION space (L1).
++
++Every contrastive attempt in this project so far has acted on the 2048-d GAP
++feature (GDRNet's DahLoss, AdaIN, MixStyle). This one acts on the classifier
++output instead, which buys one thing the feature space cannot express: the DR
++grade is ORDINAL, and a 5-d prediction vector has an axis order, so "grade 0 vs
++grade 4" and "grade 0 vs grade 1" can be treated as different distances. SupCon
++on features treats both as simply "different class".
++
++    p          = softmax(classifier(feature))          [B, 5]
++    sim[i,j]   = cos(p_i, p_j)                          in [0, 1], p >= 0
++    logit[i,j] = sim[i,j] / tau + sign * lam * |y_i - y_j|      sign = -1
++    L_pcol     = -log( sum_{j in P(i)} exp(logit[i,j])
++                       / sum_{j != i}  exp(logit[i,j]) )
++
++WHAT THE ORDINAL TERM ACTUALLY DOES -- READ THIS BEFORE INTERPRETING A RESULT
++
++The intent behind `- lam * |dy|` was "push far-grade pairs harder". Measured on
++the gradient (scripts/test_pcol.py, whose numbers are worth reading), it does
++the opposite. For a negative pair the loss's pull on sim[i,j] is that pair's
++softmax share of the denominator:
++
++    dL_i / dsim[i,j] = exp(logit[i,j]) / sum_{k!=i} exp(logit[i,k]) / tau
++
++which DEcreases in |dy| when the sign is minus. So the minus form does not
++spread the grades out; it concentrates the contrastive gradient on ADJACENT
++grades and lets distant pairs go. That is a coherent objective -- the 0-vs-4
++boundary is not where this model fails, the 0/1 and 1/2 boundaries are, and it
++lines up with the declared watch metric (per-class F1 on c1) -- but it is not
++the objective the formula was written to express, so it is stated here rather
++than left to be rediscovered from a null result.
++
++The sign is a config knob (_C.PCOL.SIGN) so the "genuinely push far pairs
++apart" variant is one flag away. It is NOT part of this sweep: L1 sweeps lam
++only, at fixed tau, one change at a time.
++
++WHY tau = 0.3, AND WHY IT IS NOT THE 0.1 FROM THE 128-d LITERATURE
++
++Measured on the six converged nohue checkpoints, source-val split
++(scripts/probe_simdist.py):
++
++    same-grade cos > 0.99   43-59% of pairs, all six targets
++    cos p10                 0.006 - 0.037
++    cos p50                 0.933 - 0.999
++    cos p10-p90 spread      1.0000 on all six
++
++The distribution is not spread out, it is BIMODAL -- pairs sit near 0 or near 1
++with little in between. So sim/tau spans the full 1/tau, and tau sets how
++violently that binary split gets amplified: tau=0.1 gives a range of 10 and
++concentrates the gradient on a handful of pairs; tau=1.0 gives a range of 1 and
++leaves the row softmax nearly uniform. 0.3 sits between the two failure modes.
++
++lam has to be commensurate with that range or the ordinal term is either
++invisible or total. At tau=0.3 the similarity term spans 3.33, so lam is swept
++over {0.8, 1.6, 3.3} -- bottom, middle and top of it. (The 0.5/1.0/2.0 quoted
++in the original instruction was pegged to tau=0.1, where the span is 10;
++carrying those numbers to tau=0.3 unchanged would have made the ordinal term
++3x stronger relative to similarity than intended.)
++
++THE SATURATION RISK IS REAL AND IS LOGGED, NOT ASSUMED
++
++At 43-59% of same-grade pairs already above 0.99, the positive term has little
++left to pull. Those numbers are from epoch 100; right after the 10-epoch warm
++start the model is far less peaked, so L1 plausibly works early and dies late.
++One end-of-run histogram cannot tell those apart, so SimLogger emits the
++distribution every VAL_EPOCH and the trajectory gets read before the AUC.
++
++The declared fallback was "switch to pre-softmax logits". That was measured too
++and it does NOT work: raw-logit cosine breaks monotonicity on 4 of 6 targets
++(mean cos dips to -0.5 at |dy|=3 then RISES at |dy|=4) and is signed, which the
+++/- lam*|dy| term is not built for. If saturation turns out to be fatal, the
++replacement fallback is a softened probability, softmax(logits / T) with T > 1,
++which keeps the non-negativity and the ordering the loss depends on.
++"""
++import logging
++
++import torch
++import torch.nn.functional as F
++
++EPS = 1e-8
++
++
++def pcol_from_sim(sim, labels, tau, lam, sign=-1.0):
++    """The loss itself, taking the cosine matrix directly.
++
++    Split out from pcol_loss so the gradient check can attach to `sim` as a
++    leaf and read the per-pair pull the loss actually applies -- on this code,
++    not on a re-derivation of it.
++
++    Anchors whose grade is unique in the batch have no positive and are
++    dropped: -log(0/x) is -inf. With BATCH_SIZE 16 over 5 grades that happens
++    often enough that silently emitting nan would end a run, so the count is
++    returned and logged.
++    """
++    b = sim.size(0)
++    dy = (labels[:, None] - labels[None, :]).abs().float()
++    logit = sim / tau + sign * lam * dy
++
++    eye = torch.eye(b, dtype=torch.bool, device=sim.device)
++    pos = (dy == 0) & ~eye                              # same grade, not self
++
++    # log-sum-exp over j != i, stabilized by the row max over that same set
++    neg_inf = torch.finfo(logit.dtype).min
++    masked = logit.masked_fill(eye, neg_inf)
++    row_max = masked.max(dim=1, keepdim=True).values.detach()
++    exp = torch.exp(masked - row_max).masked_fill(eye, 0.0)
++
++    denom = exp.sum(dim=1)
++    numer = (exp * pos).sum(dim=1)
++
++    valid = pos.any(dim=1)
++    if int(valid.sum()) == 0:
++        loss = sim.sum() * 0.0                          # keeps the graph alive
++    else:
++        loss = -(torch.log(numer[valid] + EPS)
++                 - torch.log(denom[valid] + EPS)).mean()
++
++    with torch.no_grad():
++        off = ~eye
++        neg = off & ~pos
++        stats = {
++            'sim_pos': float(sim[pos].mean()) if bool(pos.any()) else float('nan'),
++            'sim_neg': float(sim[neg].mean()) if bool(neg.any()) else float('nan'),
++            'sim_sat': float((sim[pos] > 0.99).float().mean()) if bool(pos.any()) else float('nan'),
++            'no_pos': int((~valid).sum()),
++        }
++    return loss, stats
++
++
++def pcol_loss(probs, labels, tau, lam, sign=-1.0):
++    """probs [B, C] non-negative rows (softmax output); labels [B] integer."""
++    p = F.normalize(probs, dim=1, eps=EPS)
++    return pcol_from_sim(p @ p.t(), labels, tau, lam, sign)
++
++
++class SimLogger(object):
++    """Accumulates the cosine distribution over an epoch, by grade distance.
++
++    Read this BEFORE the AUC. Two things end an arm regardless of what it
++    scored: sim_pos pinned near 1 (nothing left to pull -- the loss is
++    optimizing a constant), and mean sim failing to decrease with |dy| (the
++    ordinal term is not ordering anything, so lam is too small).
++    """
++
++    NBINS = 20
++
++    def __init__(self, num_classes=5):
++        self.k = num_classes
++        self.reset()
++
++    def reset(self):
++        self._hist = torch.zeros(self.NBINS)
++        self._sum = torch.zeros(self.k)     # mean sim per |dy|
++        self._cnt = torch.zeros(self.k)
++        self._n = 0
++        self._nopos = 0
++
++    @torch.no_grad()
++    def observe(self, probs, labels, no_pos=0):
++        p = F.normalize(probs.detach().float(), dim=1, eps=EPS)
++        sim = (p @ p.t()).cpu()
++        dy = (labels[:, None] - labels[None, :]).abs().cpu()
++        b = sim.size(0)
++        iu = torch.triu_indices(b, b, offset=1)
++        s, d = sim[iu[0], iu[1]], dy[iu[0], iu[1]]
++        if s.numel() == 0:
++            return
++        idx = (s.clamp(0, 1) * (self.NBINS - 1)).long()
++        self._hist += torch.bincount(idx, minlength=self.NBINS).float()
++        for k in range(self.k):
++            m = d == k
++            if bool(m.any()):
++                self._sum[k] += float(s[m].sum())
++                self._cnt[k] += int(m.sum())
++        self._n += s.numel()
++        self._nopos += no_pos
++
++    def summary(self):
++        if self._n == 0:
++            return '[pcol] no pairs this window'
++        h = self._hist / self._n
++        means = [(self._sum[k] / self._cnt[k]).item() if self._cnt[k] > 0
++                 else float('nan') for k in range(self.k)]
++        valid = [m for m in means if m == m]
++        mono = all(valid[i] >= valid[i + 1] for i in range(len(valid) - 1))
++        return '\n'.join([
++            '[pcol] pairs={} anchors_without_positive={}'.format(
++                self._n, self._nopos),
++            '[pcol] cos hist (20 bins, 0..1) ' + ' '.join(
++                '{:.3f}'.format(v) for v in h.tolist()),
++            '[pcol] frac cos>0.95 {:.3f}  >0.99 {:.3f}'.format(
++                float(h[-2:].sum()), float(h[-1])),
++            '[pcol] mean cos by |dy| ' + ' '.join(
++                '{}={:.4f}'.format(k, m) for k, m in enumerate(means)),
++            '[pcol] monotone decreasing: {}'.format('YES' if mono else 'NO'),
++        ])
++
++
++def log_summary(logger, tau, lam, alpha, epoch, active):
++    logging.info('[pcol] epoch {} tau={:.3f} lam={:.3f} alpha={:.3f} active={}'
++                 .format(epoch, tau, lam, alpha, active))
++    for line in logger.summary().split('\n'):
++        logging.info(line)
 diff --git a/modeling/resnet.py b/modeling/resnet.py
 index 62c5117..f9b02a8 100644
 --- a/modeling/resnet.py
@@ -2137,6 +3531,344 @@ index 62c5117..f9b02a8 100644
          return self.layer4(x)
  
      def forward(self, x):
+diff --git a/modeling/softtarget.py b/modeling/softtarget.py
+new file mode 100644
+index 0000000..e370bea
+--- /dev/null
++++ b/modeling/softtarget.py
+@@ -0,0 +1,205 @@
++"""Ordinal soft targets for the classification loss.
++
++WHY THIS EXISTS
++
++The PCOL sweep (18 runs, 6 targets x 3 lambda) came back a measured null, and
++the sim log said why. The prediction-space cosine starts healthy and collapses:
++
++    epoch 10    |dy|= 0/1/2/3/4  =  0.80 / 0.38 / 0.17 / 0.05 / 0.04
++    epoch 100   |dy|= 0/1/2/3/4  =  0.99 / 0.011 / 0.004 / 0.0003 / 0.0003
++
++reproduced on all six targets, and completely unmoved by lambda over a 4x range
++(|dy|=1 at epoch 100 was 0.0121/0.0121/0.0125 on FGADR, 0.0116/0.0107/0.0113 on
++DEEPDR, and so on). Once |dy|=1 and |dy|=2 are both ~0.01, "the grade is
++ordered" has stopped being true of the space, and no term written on top of
++that space has anything left to hold.
++
++The collapse is not PCOL's doing -- PCOL was fighting it. It is what one-hot CE
++asks for: the only zero-loss prediction is a vertex of the simplex, so training
++walks every sample to a vertex and all cross-grade cosines go to 0 together.
++
++So fix the target instead of adding a term. A soft target that is itself graded
++by |k - y| has a non-degenerate cosine geometry, and CE against it has its
++optimum AT that geometry rather than at a vertex.
++
++FORWARD, NOT REVERSE
++
++Implemented as CE against the soft target, -sum_k t_k log p_k, which is
++KL(t || p) + H(t) and gradient-identical to forward KL.
++
++The reverse direction, KL(p || t), is the wrong tool for this specific job. It
++is mode-seeking, and a collapsed p = onehot(y) costs it only -log t_y -- a
++finite constant. Forward KL costs infinity for the same p, because t_k > 0 at
++k != y where p_k -> 0. We are trying to forbid collapse, so we need the
++direction that makes collapse infinitely expensive.
++
++TARGET SHAPES, AND THE GEOMETRY EACH ONE PINS DOWN
++
++Cosine between the target rows themselves, by grade distance -- this is the
++floor the converged predictions can be expected to sit near:
++
++                |dy|=0   1       2       3       4       peak mass
++    one-hot     1.000   0.000   0.000   0.000   0.000   1.000
++    exp T=0.5   1.000   0.266   0.054   0.010   0.002   0.765
++    exp T=0.7   1.000   0.453   0.161   0.051   0.016   0.627
++    exp T=1.0   1.000   0.649   0.346   0.168   0.079   0.498
++    unif e=0.3  1.000   0.172   0.172   0.172   0.172   0.760
++
++exp T=0.7 lands on 0.45/0.16/0.05, which is the epoch-10 gradation this model
++demonstrably had before CE flattened it. That is the design basis: put back the
++structure training used to have and then destroyed, rather than invent one.
++
++'uniform' is the CONTROL, not a candidate. Its off-diagonal cosines are all
++equal, so it supplies exactly the same amount of softening with none of the
++ordinal information. If exp wins and uniform does not, ordinality is what
++mattered; if both win equally, the gain was just label smoothing and has
++nothing to do with the grade being ordered. Matched by peak mass, not by
++parameter value -- see matched_uniform_eps.
++"""
++import torch
++import torch.nn.functional as F
++
++
++def build_targets(num_classes, mode, param, device=None, dtype=torch.float32):
++    """[K, K] matrix whose row y is the soft target for label y.
++
++    mode 'none'    one-hot; CE against it is exactly F.cross_entropy
++         'exp'     t_k ~ exp(-|k - y| / param)      param = T
++         'expabs'  'exp' with an ABSORBING boundary -- see below
++         'gauss'   t_k ~ exp(-(k - y)^2 / 2 param^2) param = sigma
++         'uniform' (1 - param) on y, param / K spread over all K
++         'matched' THE CONTROL: exp(param)'s peak PER ROW, rest spread flat
++    """
++    k = torch.arange(num_classes, dtype=dtype, device=device)
++    d = (k[None, :] - k[:, None]).abs()
++
++    if mode == 'none':
++        t = torch.eye(num_classes, dtype=dtype, device=device)
++    elif mode == 'exp':
++        t = torch.exp(-d / float(param))
++    elif mode == 'expabs':
++        # ABSORBING BOUNDARY. Same exp(-|k-y|/T) kernel, different treatment of
++        # the mass that falls off the ends of the scale.
++        #
++        # 'exp' truncates at k in [0, K-1] and then renormalizes the row. That
++        # renormalization is not neutral: the mass belonging to the phantom
++        # grades 5, 6, ... is redistributed over the row IN PROPORTION to what
++        # is already there, so most of it lands on the near neighbours. For
++        # y=4 at T=0.7 the phantom mass is 0.315 of the raw row, and c3 --
++        # which is nowhere near the boundary -- collects the largest absolute
++        # share of it. c3's target is inflated by an amount that has nothing
++        # to do with c3 and everything to do with where the scale was cut.
++        # That is a boundary artefact, not a modelling choice, and it shows up
++        # as the endpoint rows being SHARPER than the interior ones
++        # (peak 0.761 at y in {0,4} vs 0.627 at y=2).
++        #
++        # Grades 5, 6, ... do not exist because grade 4 is "4 or worse" --
++        # the scale is censored at the top, not genuinely finite. The mass
++        # beyond an endpoint therefore belongs TO THAT ENDPOINT, not spread
++        # back inward. Sum the geometric tail in closed form and add it there:
++        #
++        #     r = exp(-1/T)
++        #     left  tail at c0    = sum_{d > y}     r^d = r^(y+1)   / (1-r)
++        #     right tail at c_K-1 = sum_{d > K-1-y} r^d = r^(K-y)   / (1-r)
++        #
++        # The row then needs no renormalization at all -- it already sums to
++        # the same total as the untruncated infinite row -- but it is divided
++        # through at the end like every other mode, which is a no-op here.
++        #
++        #   exp    T=0.7, y=4  [0.0025, 0.0105, 0.0437, 0.1824, 0.7610]
++        #   expabs T=0.7, y=4  [0.0027, 0.0084, 0.0352, 0.1470, 0.8067]
++        #
++        # c3 drops 0.1824 -> 0.1470, which is exactly the interior neighbour
++        # weight (0.1470 = r/(1+2r+2r^2+...)), so every grade now gets the
++        # weight its DISTANCE earns and nothing more. The peak becomes higher
++        # at the endpoints (0.807 vs 0.761) because the absorbed tail is real
++        # mass at that grade -- "4 or worse" genuinely is more probable than a
++        # bare 4.
++        T = float(param)
++        r = float(torch.exp(torch.tensor(-1.0 / T, dtype=torch.float64)))
++        t = torch.exp(-d / T)
++        y = torch.arange(num_classes, device=device, dtype=dtype)
++        rr = torch.tensor(r, device=device, dtype=dtype)
++        t[:, 0] += rr ** (y + 1) / (1.0 - rr)
++        t[:, num_classes - 1] += rr ** (num_classes - y) / (1.0 - rr)
++    elif mode == 'gauss':
++        t = torch.exp(-(d ** 2) / (2.0 * float(param) ** 2))
++    elif mode == 'uniform':
++        eps = float(param)
++        t = torch.full((num_classes, num_classes), eps / num_classes,
++                       dtype=dtype, device=device)
++        t += torch.eye(num_classes, dtype=dtype, device=device) * (1.0 - eps)
++    elif mode == 'matched':
++        # THE CONTROL. param = T of the exp target being matched.
++        #
++        # Peak mass is matched PER ROW, not by one scalar eps, because exp's
++        # own peak is not constant across rows: at T=0.7 it is 0.761 at the
++        # endpoint grades and 0.627 in the middle, since grades 0 and 4 have a
++        # neighbour on one side only and lose less mass. A single eps taken
++        # from row 0 -- which is what matched_uniform_eps returns -- would make
++        # the control SHARPER than exp on the three interior rows (0.761 vs
++        # 0.627) and reintroduce exactly the softness confound it exists to
++        # remove.
++        #
++        #   exp T=0.7, y=2   [0.050, 0.200, 0.500, 0.200, 0.050]
++        #   matched,   y=2   [0.125, 0.125, 0.500, 0.125, 0.125]
++        #
++        # Same peak, same total off-diagonal mass, flat instead of graded.
++        src = build_targets(num_classes, 'exp', param, device=device,
++                            dtype=dtype)
++        peak = src.diagonal().clone()                       # [K]
++        off = (1.0 - peak) / (num_classes - 1)              # spread the rest
++        t = off[:, None].repeat(1, num_classes)
++        t[torch.arange(num_classes, device=device),
++          torch.arange(num_classes, device=device)] = peak
++    else:
++        raise ValueError('unknown soft target mode: {}'.format(mode))
++
++    return t / t.sum(dim=1, keepdim=True)
++
++
++def soft_ce(logits, labels, targets, reduction='mean'):
++    """-sum_k t_k log p_k.
++
++    With a one-hot `targets` this is F.cross_entropy to within float error;
++    scripts/test_softtarget.py asserts that, since an inert 'none' mode is what
++    makes the arm comparable to the existing ERM_nohue baseline.
++
++    reduction='none' returns the per-sample vector [B]. GDRNet needs it: its
++    DahLoss multiplies the per-sample CE by a class weight and a domain weight
++    before averaging (losses.py, forward), so reducing here would silently drop
++    the reweighting that GDRNet's whole imbalance story rests on.
++    """
++    per = -(targets[labels] * F.log_softmax(logits, dim=1)).sum(dim=1)
++    if reduction == 'none':
++        return per
++    if reduction == 'mean':
++        return per.mean()
++    raise ValueError('unknown reduction: {}'.format(reduction))
++
++
++def matched_uniform_eps(num_classes, mode, param):
++    """The single uniform-smoothing eps matching row 0's peak mass.
++
++    SUPERSEDED as the control by mode='matched', and kept only for the scalar
++    it reports. It reads the peak off ROW 0, and exp's peak is not constant
++    across rows (T=0.7: 0.761 at the endpoints, 0.627 in the middle), so the
++    eps it returns makes the control sharper than exp on every interior grade.
++    Use build_targets(K, 'matched', T) instead, which matches row by row.
++    """
++    peak = float(build_targets(num_classes, mode, param)[0, 0])
++    return (1.0 - peak) / (1.0 - 1.0 / num_classes)
++
++
++def target_geometry(num_classes, mode, param):
++    """Mean cosine between target rows by |dy| -- the geometry being imposed.
++
++    Logged once at construction so a run records what it was actually asking
++    for, next to what the predictions ended up doing.
++    """
++    t = build_targets(num_classes, mode, param)
++    tn = F.normalize(t, dim=1)
++    sim = tn @ tn.t()
++    k = torch.arange(num_classes)
++    d = (k[None, :] - k[:, None]).abs()
++    return [float(sim[d == j].mean()) for j in range(num_classes)]
+diff --git a/modeling/wneg.py b/modeling/wneg.py
+new file mode 100644
+index 0000000..875b737
+--- /dev/null
++++ b/modeling/wneg.py
+@@ -0,0 +1,121 @@
++"""Weighted-negative ordinal loss on the 5-d PREDICTION space (PCOL's L2).
++
++    p          = softmax(classifier(feature))          [B, 5]
++    s[i,j]     = cos(p_i, p_j)                          in [0, 1], p >= 0
++    w[i,j]     = |y_i - y_j|                            0 for same grade
++    L_i        = -log( sum_{j!=i} (1 - s[i,j]) * w[i,j] / sum_{j!=i} w[i,j] )
++
++Minimizing L maximizes the w-weighted mean DISSIMILARITY to other grades: the
++further apart two grades are, the harder their predictions are pushed apart.
++Same-grade pairs carry w = 0 and drop out entirely.
++
++WHY THE DENOMINATOR IS sum w AND NOT sum (1-s)*w
++
++The form this was first written as,
++
++    L_i = -log( sum_{n in N(i)} (1-s)*w / sum_{a != i} (1-s)*w )
++
++is identically zero. N(i) means "the negatives", but a same-grade pair already
++has w = 0, so it contributes nothing to the denominator either -- the two sums
++range over the same set and are equal term by term. Verified numerically before
++writing this file: max |numerator - denominator| = 0.0 over a random batch, and
++L = -0.0 with no gradient. Normalizing by sum w instead makes the ratio a
++weighted mean of (1-s) in [0,1], which is what the intent was.
++
++WHAT THE GRADIENT ACTUALLY DOES -- the reason this exists at all
++
++PCOL (L1) put the ordinal term inside the exponent as `- lam * |dy|`, and the
++gradient check found it did the OPPOSITE of the intent: the pull on a negative
++pair is that pair's softmax share of the denominator, which DEcreases in |dy|
++under a minus sign. Measured: 0.0075 at |dy|=1 down to 0.0001 at |dy|=4. Far
++pairs were let go, not pushed.
++
++Here w multiplies (1-s) directly, so the pull grows with |dy|. Measured on this
++code over a random batch (scripts/test_wneg.py holds the assertion):
++
++    |dy|=1  +0.0058     |dy|=3  +0.0140
++    |dy|=2  +0.0091     |dy|=4  +0.0150
++    |dy|=0  +0.000000   (exactly, by construction)
++
++Positive sign = pushes sim down. This is the direct correction of L1's defect.
++
++Note the |dy|=2 : |dy|=1 ratio is 1.56, not the 2.0 that w alone would give.
++The -log couples every pair in a row through a shared 1/numerator_i factor, so
++linearity in w holds WITHIN an anchor's row, not across anchors with different
++row sums. That is a property of the form, not a bug, and it is asserted as 1.56
++rather than 2.0 so a future refactor that silently changes it gets caught.
++
++THERE IS NO ATTRACTIVE TERM
++
++w = 0 for same-grade pairs means this loss never pulls anything together; it
++only pushes apart. That is deliberate but it is also the thing most likely to
++break it: alone, "push everything apart" is minimized by a uniform prediction,
++which is exactly the collapse SoftCE exists to prevent. This loss is therefore
++only defined on top of a soft target, never on one-hot CE:
++
++    L = L_softce + alpha * L_wneg
++
++and [[pcol-null-prediction-space-collapse]] is why -- PCOL's L1 died because
++one-hot CE collapsed the prediction space (mean cos at |dy|=1 went 0.38 at
++epoch 10 to 0.011 at epoch 100) and nothing written on top of that space had
++anything to hold. SoftCE keeps the space open; that was measured
++([[softce-ordinal-targets-work]], 18/18 AUC gain). If a run here shows the same
++collapse trace, alpha is not the problem and no alpha will fix it.
++"""
++import logging
++
++import torch
++import torch.nn.functional as F
++
++EPS = 1e-12
++
++
++def wneg_from_sim(sim, labels):
++    """The loss itself, taking the cosine matrix directly.
++
++    Split out so the gradient check can attach to `sim` as a leaf and read the
++    per-pair pull on this code rather than on a re-derivation of it -- the same
++    split that caught L1's inverted gradient.
++
++    An anchor whose grade is the ONLY grade in the batch has sum w = 0 and no
++    defined loss; -log(0/0) is nan. With BATCH_SIZE 16 over 5 grades this is
++    rare but not impossible, so those rows are dropped and counted rather than
++    silently producing nan mid-run.
++    """
++    b = sim.size(0)
++    dy = (labels[:, None] - labels[None, :]).abs().float()
++    eye = torch.eye(b, dtype=torch.bool, device=sim.device)
++    w = dy.masked_fill(eye, 0.0)
++
++    numer = ((1.0 - sim) * w).sum(dim=1)
++    denom = w.sum(dim=1)
++
++    valid = denom > 0
++    if int(valid.sum()) == 0:
++        # keeps the graph alive so .backward() does not error on a degenerate
++        # batch; contributes exactly zero gradient
++        loss = sim.sum() * 0.0
++    else:
++        loss = -(torch.log(numer[valid] + EPS)
++                 - torch.log(denom[valid] + EPS)).mean()
++
++    with torch.no_grad():
++        off = ~eye
++        pos = (dy == 0) & off
++        neg = (dy > 0) & off
++        stats = {
++            'sim_pos': float(sim[pos].mean()) if bool(pos.any()) else float('nan'),
++            'sim_neg': float(sim[neg].mean()) if bool(neg.any()) else float('nan'),
++            # the weighted mean dissimilarity the loss is actually maximizing,
++            # in [0,1]. Reading it over epochs says whether the term is doing
++            # anything at all, independently of whether the metric moved.
++            'wdis': float((numer[valid] / denom[valid]).mean()) if bool(valid.any()) else float('nan'),
++            'no_pair': int((~valid).sum()),
++        }
++    return loss, stats
++
++
++def wneg_loss(probs, labels):
++    """probs [B, C] non-negative rows (softmax output); labels [B] integer."""
++    p = F.normalize(probs, dim=1, eps=EPS)
++    return wneg_from_sim(p @ p.t(), labels)
 diff --git a/utils/args.py b/utils/args.py
 index aaa1d30..eecd377 100644
 --- a/utils/args.py

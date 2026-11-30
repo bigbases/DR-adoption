@@ -20,6 +20,5 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-This license covers the files of this repository outside DGDR/. DGDR/ is a copy of
-the GDRNet authors' code (github.com/chehx/DGDR) with local changes and is not
-covered by this license.
+The GDRNet authors' code (github.com/chehx/DGDR), which scripts/setup_dgdr.sh
+fetches, is not part of this repository and is not covered by this license.
