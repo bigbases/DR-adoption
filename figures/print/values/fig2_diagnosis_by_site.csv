@@ -1,0 +1,107 @@
+site,config,score,est,lo,hi,diagnosis,open
+APTOS,s42,s,0.9416,0.9302,0.9525,thr,False
+APTOS,s42,P2,0.9205,0.9075,0.9322,thr,False
+DeepDR,s42,s,0.9243,0.8992,0.9404,met,False
+DeepDR,s42,P2,0.9217,0.8961,0.9451,met,False
+IDRiD,s42,s,0.8691,0.7961,0.9396,thr,True
+IDRiD,s42,P2,0.8743,0.7979,0.9355,thr,True
+Messidor-2,s42,s,0.8625,0.7603,0.911,thr,True
+Messidor-2,s42,P2,0.8368,0.7883,0.8877,thr,True
+Retinal-Lesions,s42,s,0.6581,0.5978,0.7202,ord,False
+Retinal-Lesions,s42,P2,0.6759,0.614,0.7203,ord,False
+FGADR,s42,s,0.7508,0.6861,0.8007,ord,False
+FGADR,s42,P2,0.738,0.6725,0.7931,ord,False
+DDR,s42,s,0.8067,0.7878,0.8266,ord,True
+DDR,s42,P2,0.8634,0.8494,0.8773,thr,False
+NMC,s42,s,0.6389,0.5243,0.7736,ord,False
+NMC,s42,P2,0.6578,0.5403,0.7797,ord,False
+"DDR, pooled model",s42,s,0.829,0.8013,0.8532,thr,True
+"DDR, pooled model",s42,P2,0.8784,0.8634,0.8927,thr,False
+"NMC, pooled model",s42,s,0.5681,0.4572,0.7619,ord,False
+"NMC, pooled model",s42,P2,0.6442,0.4836,0.7687,ord,False
+NMC without MA-free,s42,s,0.9353,0.9044,0.9636,met,False
+NMC without MA-free,s42,P2,0.9327,0.8975,0.9632,met,False
+APTOS,s43,s,0.9434,0.9303,0.9534,thr,False
+APTOS,s43,P2,0.9246,0.9117,0.9381,thr,False
+DeepDR,s43,s,0.9137,0.8788,0.94,thr,False
+DeepDR,s43,P2,0.9146,0.8747,0.9411,thr,False
+IDRiD,s43,s,0.8743,0.7879,0.9372,thr,True
+IDRiD,s43,P2,0.8639,0.7784,0.946,thr,True
+Messidor-2,s43,s,0.8462,0.7835,0.8921,thr,True
+Messidor-2,s43,P2,0.8112,0.749,0.8625,ord,True
+Retinal-Lesions,s43,s,0.672,0.6167,0.723,ord,False
+Retinal-Lesions,s43,P2,0.67,0.6141,0.7254,ord,False
+FGADR,s43,s,0.7508,0.6984,0.8062,ord,False
+FGADR,s43,P2,0.7348,0.6622,0.7928,ord,False
+DDR,s43,s,0.8215,0.8018,0.8432,ord,True
+DDR,s43,P2,0.8725,0.8596,0.885,thr,False
+NMC,s43,s,0.6553,0.5242,0.775,ord,False
+NMC,s43,P2,0.663,0.5404,0.7826,ord,False
+"DDR, pooled model",s43,s,0.8612,0.8412,0.8782,thr,False
+"DDR, pooled model",s43,P2,0.8847,0.8688,0.899,thr,False
+"NMC, pooled model",s43,s,0.6681,0.5263,0.7794,ord,False
+"NMC, pooled model",s43,P2,0.6814,0.5258,0.7911,ord,False
+APTOS,s44,s,0.937,0.9245,0.9482,thr,False
+APTOS,s44,P2,0.9306,0.9181,0.9417,thr,False
+DeepDR,s44,s,0.9199,0.8915,0.9404,thr,False
+DeepDR,s44,P2,0.9129,0.8846,0.9355,thr,False
+IDRiD,s44,s,0.9005,0.816,0.9552,thr,True
+IDRiD,s44,P2,0.8953,0.7766,0.9565,thr,True
+Messidor-2,s44,s,0.7925,0.6968,0.8788,ord,True
+Messidor-2,s44,P2,0.7879,0.7147,0.8727,ord,True
+Retinal-Lesions,s44,s,0.6779,0.6172,0.7262,ord,False
+Retinal-Lesions,s44,P2,0.6978,0.6399,0.744,ord,False
+FGADR,s44,s,0.7572,0.6984,0.8212,ord,False
+FGADR,s44,P2,0.7508,0.6908,0.8092,ord,False
+DDR,s44,s,0.8019,0.7799,0.8231,ord,False
+DDR,s44,P2,0.8585,0.8432,0.8728,thr,False
+NMC,s44,s,0.6295,0.5015,0.7612,ord,False
+NMC,s44,P2,0.6504,0.5286,0.7775,ord,False
+"DDR, pooled model",s44,s,0.8173,0.789,0.8447,ord,True
+"DDR, pooled model",s44,P2,0.8688,0.849,0.8864,thr,False
+"NMC, pooled model",s44,s,0.7106,0.5584,0.8044,ord,False
+"NMC, pooled model",s44,P2,0.6726,0.5355,0.8116,ord,False
+APTOS,vit,s,0.9287,0.9165,0.9398,thr,False
+APTOS,vit,P2,0.9264,0.9134,0.9385,thr,False
+DeepDR,vit,s,0.846,0.8047,0.8847,thr,True
+DeepDR,vit,P2,0.8407,0.8029,0.8751,thr,True
+IDRiD,vit,s,0.7696,0.6617,0.8619,ord,True
+IDRiD,vit,P2,0.712,0.6344,0.8404,ord,True
+Messidor-2,vit,s,0.359,0.2566,0.4285,ord,False
+Messidor-2,vit,P2,0.4134,0.3415,0.4715,ord,False
+Retinal-Lesions,vit,s,0.4891,0.4268,0.5606,ord,False
+Retinal-Lesions,vit,P2,0.5169,0.4598,0.5769,ord,False
+FGADR,vit,s,0.7284,0.6502,0.789,ord,False
+FGADR,vit,P2,0.6837,0.6271,0.7516,ord,False
+DDR,vit,s,0.5865,0.566,0.6115,ord,False
+DDR,vit,P2,0.6785,0.6603,0.6978,ord,False
+NMC,vit,s,0.4596,0.3629,0.5692,ord,False
+NMC,vit,P2,0.4324,0.3487,0.5418,ord,False
+"DDR, pooled model",vit,s,0.6013,0.576,0.6282,ord,False
+"DDR, pooled model",vit,P2,0.7026,0.6722,0.7307,ord,False
+"NMC, pooled model",vit,s,0.4947,0.3899,0.6188,ord,False
+"NMC, pooled model",vit,P2,0.4796,0.3922,0.6121,ord,False
+NMC without MA-free,vit,s,0.6442,0.5042,0.7834,ord,False
+NMC without MA-free,vit,P2,0.6838,0.5068,0.7891,ord,False
+APTOS,ret,s,0.9324,0.9179,0.9438,thr,False
+APTOS,ret,P2,0.9425,0.9279,0.9543,thr,False
+DeepDR,ret,s,0.9093,0.8852,0.9369,thr,False
+DeepDR,ret,P2,0.9181,0.8819,0.9441,thr,False
+IDRiD,ret,s,0.9424,0.9034,0.9839,thr,False
+IDRiD,ret,P2,0.9581,0.9143,0.9889,thr,False
+Messidor-2,ret,s,0.5385,0.4208,0.6783,ord,False
+Messidor-2,ret,P2,0.5439,0.4459,0.6863,ord,False
+Retinal-Lesions,ret,s,0.5408,0.4702,0.6198,ord,False
+Retinal-Lesions,ret,P2,0.6024,0.5327,0.6741,ord,False
+FGADR,ret,s,0.7029,0.6463,0.7624,ord,False
+FGADR,ret,P2,0.7284,0.6404,0.7882,ord,False
+DDR,ret,s,0.6069,0.5835,0.6318,ord,False
+DDR,ret,P2,0.7351,0.7136,0.7578,ord,False
+NMC,ret,s,0.6655,0.57,0.7537,ord,False
+NMC,ret,P2,0.6625,0.5777,0.7728,ord,False
+"DDR, pooled model",ret,s,0.6293,0.5953,0.659,ord,False
+"DDR, pooled model",ret,P2,0.7688,0.7489,0.7907,ord,False
+"NMC, pooled model",ret,s,0.6761,0.5583,0.7765,ord,False
+"NMC, pooled model",ret,P2,0.6673,0.5609,0.7854,ord,False
+NMC without MA-free,ret,s,0.8749,0.7608,0.9461,thr,True
+NMC without MA-free,ret,P2,0.8752,0.7626,0.9477,thr,True

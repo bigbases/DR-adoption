@@ -1,0 +1,43 @@
+site,profile,model,estimate,lo,hi
+NMC,No DR lesion,external,0.1418,0.1203,0.1577
+NMC,No DR lesion,last_layer,0.1485,0.1291,0.1614
+NMC,No DR lesion,full_fine_tuning,0.1574,0.1389,0.1697
+NMC,MA only,external,0.4587,0.3244,0.5918
+NMC,MA only,last_layer,0.3998,0.2906,0.5207
+NMC,MA only,full_fine_tuning,0.3204,0.2031,0.4367
+NMC,Haemorrhage only,external,0.6347,0.4981,0.7673
+NMC,Haemorrhage only,last_layer,0.5758,0.4468,0.6969
+NMC,Haemorrhage only,full_fine_tuning,0.4562,0.3205,0.6063
+NMC,Exudate only,external,0.3601,0.2471,0.4872
+NMC,Exudate only,last_layer,0.3841,0.2786,0.5017
+NMC,Exudate only,full_fine_tuning,0.5316,0.4004,0.646
+NMC,Cotton-wool spot only,external,0.2315,0.0226,0.4263
+NMC,Cotton-wool spot only,last_layer,0.418,0.1133,0.6649
+NMC,Cotton-wool spot only,full_fine_tuning,0.4084,0.1269,0.6615
+NMC,MA + haemorrhage only,external,0.9061,0.8191,0.9653
+NMC,MA + haemorrhage only,last_layer,0.8437,0.7445,0.9181
+NMC,MA + haemorrhage only,full_fine_tuning,0.7201,0.5918,0.834
+NMC,MA + exudate or CWS,external,0.839,0.7117,0.9182
+NMC,MA + exudate or CWS,last_layer,0.8529,0.7228,0.9296
+NMC,MA + exudate or CWS,full_fine_tuning,0.7743,0.6038,0.8768
+NMC,>=2 referable lesion types,external,0.9481,0.9058,0.9745
+NMC,>=2 referable lesion types,last_layer,0.9557,0.9166,0.9793
+NMC,>=2 referable lesion types,full_fine_tuning,0.9398,0.8948,0.9675
+Retinal-Lesions,MA only,external,0.1169,0.0661,0.1596
+Retinal-Lesions,MA only,last_layer,0.1028,0.058,0.1394
+Retinal-Lesions,MA only,full_fine_tuning,0.1092,0.0654,0.1502
+Retinal-Lesions,Haemorrhage only,external,0.3844,0.2166,0.5634
+Retinal-Lesions,Haemorrhage only,last_layer,0.3259,0.1768,0.4801
+Retinal-Lesions,Haemorrhage only,full_fine_tuning,0.435,0.2485,0.587
+Retinal-Lesions,MA + haemorrhage only,external,0.3684,0.2897,0.438
+Retinal-Lesions,MA + haemorrhage only,last_layer,0.3898,0.3163,0.4531
+Retinal-Lesions,MA + haemorrhage only,full_fine_tuning,0.3963,0.3261,0.456
+Retinal-Lesions,MA + exudate or CWS,external,0.1982,0.0747,0.3734
+Retinal-Lesions,MA + exudate or CWS,last_layer,0.2201,0.0833,0.3919
+Retinal-Lesions,MA + exudate or CWS,full_fine_tuning,0.2112,0.0919,0.3764
+Retinal-Lesions,>=2 referable lesion types,external,0.7405,0.679,0.7916
+Retinal-Lesions,>=2 referable lesion types,last_layer,0.7789,0.7308,0.8186
+Retinal-Lesions,>=2 referable lesion types,full_fine_tuning,0.7588,0.7109,0.7984
+Retinal-Lesions,PDR signs,external,0.9637,0.9009,0.9958
+Retinal-Lesions,PDR signs,last_layer,0.9588,0.9048,1.0
+Retinal-Lesions,PDR signs,full_fine_tuning,0.9483,0.8764,0.9913

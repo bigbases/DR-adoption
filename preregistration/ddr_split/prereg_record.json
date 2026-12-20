@@ -1,0 +1,15 @@
+{
+ "file": "README_prereg_frozen.md",
+ "sha256": "4d5cc72b54e908ceeec0f141020d7a61389655d683254956bd4aac0e3862de6d",
+ "saved_at": "2026-10-22T08:17:58",
+ "recorded_at": "2026-10-22T08:17:58",
+ "amendments": [
+  {
+   "file": "README_prereg_amend1.md",
+   "sha256": "8a03ccb5e09cefbfb9772fab78accc8cf6251790755018b8deb78f44e42b8a94",
+   "saved_at": "2026-10-22T08:19:48",
+   "recorded_at": "2026-10-22T08:19:48",
+   "note": "synthetic-score check revealed label structure only; no real scores seen"
+  }
+ ]
+}

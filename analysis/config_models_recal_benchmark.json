@@ -1,0 +1,30 @@
+{
+ "_comment": [
+  "Model/target list for rerun_recal_bench_per_image.py. The default entries reproduce the recal_benchmark job list exactly (asserted).",
+  "domains: order fixes the split / k-shot seeds (index = dom_idx in recal_benchmark make_split). Never reorder; append new domains (e.g. DDR) at the end.",
+  "loader types: single_source_npz (runs/<run>/all_domains.npz + head .pth), target_outputs_npz (multisource LODO target file),",
+  "  all6_crossval_npz (pooled all-6 file, crossval part), backbones_outputs (results/backbones/outputs/<run>/<DOMAIN>.npz; set: full | crossval).",
+  "To add backbones ViT-B/16 / RETFound GDRNet or DDR: add an entry (backbones_outputs) and/or append DDR to domains and to the entry's targets."
+ ],
+ "domains": ["APTOS", "DEEPDR", "FGADR", "IDRID", "MESSIDOR", "RLDR"],
+ "models": [
+  {"setting": "S1", "loader": "single_source_npz", "backbones": ["resnet50", "vit", "retfound"],
+   "heads": ["coral", "ce"], "sources": ["APTOS", "DEEPDR", "FGADR", "IDRID", "MESSIDOR", "RLDR"],
+   "targets": "all_but_source",
+   "run": {"coral": "20260821_ERM_coral_{bb}_single-{src}", "ce": "20260911_ERM_ce_{bb}_single-{src}"},
+   "head_ckpt": {"coral": "last", "ce": "best"}},
+  {"setting": "S2", "loader": "target_outputs_npz", "backbone": "resnet50", "head": "ce",
+   "targets": ["APTOS", "DEEPDR", "FGADR", "IDRID", "MESSIDOR", "RLDR"],
+   "source": "lodo-{t}", "run": "20260901_GDRNet_ce_resnet50_lodo-{t}",
+   "path": "$DR_OUT/results/outputs_multisource/ordinal_recalib/target_outputs/{run}.npz"},
+  {"setting": "S3", "loader": "all6_crossval_npz", "backbone": "resnet50", "head": "ce",
+   "targets": ["APTOS", "DEEPDR", "FGADR", "IDRID", "MESSIDOR", "RLDR"],
+   "source": "all6", "run": "20260909_GDRNet_ce_resnet50_all6/last",
+   "path": "$DR_OUT/results/outputs_pooled/per_domain_boundary/outputs/last_outputs.npz"}
+ ],
+ "_example_not_run": [
+  {"setting": "S2", "loader": "backbones_outputs", "backbone": "vit", "head": "ce", "set": "full",
+   "targets": ["APTOS", "DEEPDR", "FGADR", "IDRID", "MESSIDOR", "RLDR"],
+   "source": "lodo-{t}", "run": "<backbones run id with {t}>", "path": "$DR_OUT/results/backbones/outputs/{run}/{t}.npz"}
+ ]
+}

@@ -1,0 +1,14 @@
+# data and results live outside the repository (see README, Paths)
+/datasets/
+/outputs/
+/results/
+__pycache__/
+*.pyc
+.DS_Store
+
+# outputs of the worked example
+/examples/aptos/aptos_input.csv
+/examples/aptos/report/
+
+# GDRNet authors' code, fetched by scripts/setup_dgdr.sh (not distributed)
+/DGDR/

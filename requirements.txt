@@ -1,0 +1,16 @@
+# Environment used for the reported runs (Python 3.10, CUDA 12.8).
+torch==2.9.1
+torchvision==0.24.1
+timm==1.0.28                 # ViT-B/16 and RETFound backbones (experiments/E14_backbone_ext)
+numpy==2.2.6
+scipy==1.15.2
+scikit-learn==1.7.2
+scikit-image==0.25.2
+pandas==2.3.3
+Pillow==12.3.0
+opencv-python-headless==5.0.0.93
+yacs==0.1.8                  # DGDR configs
+backpack-for-pytorch==1.7.1  # imported by DGDR/algorithms.py
+tensorboard==2.21.0
+tqdm==4.69.0
+matplotlib==3.10.9

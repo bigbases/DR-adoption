@@ -1,0 +1,16 @@
+site,model,estimate,lo,hi
+APTOS,external,0.9428,0.9299,0.9559
+APTOS,last_layer,0.9509,0.937,0.9633
+APTOS,full_fine_tuning,0.9447,0.9329,0.9573
+Retinal-Lesions,external,0.6675,0.5962,0.7483
+Retinal-Lesions,last_layer,0.6762,0.6053,0.7506
+Retinal-Lesions,full_fine_tuning,0.6563,0.5835,0.7285
+DDR,external,0.6541,0.6103,0.6974
+DDR,last_layer,0.7911,0.7557,0.8245
+DDR,full_fine_tuning,0.7664,0.7159,0.8116
+NMC,external,0.638,0.4856,0.786
+NMC,last_layer,0.6612,0.5165,0.7948
+NMC,full_fine_tuning,0.6971,0.5847,0.7883
+"NMC, pooled model",external,0.6123,0.4522,0.7836
+"NMC, pooled model",last_layer,0.6355,0.4513,0.7756
+"NMC, pooled model",full_fine_tuning,0.7029,0.5876,0.796

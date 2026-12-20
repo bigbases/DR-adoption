@@ -1,0 +1,57 @@
+panel,series,feature,estimate,lo,hi
+a,consensus,Microaneurysm presence,0.537,0.3639,0.7427
+a,consensus,Haemorrhage presence,-0.1302,-0.3432,0.0296
+a,consensus,Hard exudate presence,0.2609,-0.0234,0.5465
+a,consensus,Cotton-wool spot presence,0.0701,-0.238,0.3684
+a,consensus,Microaneurysm count,0.0379,-0.239,0.3011
+a,consensus,Haemorrhage count,0.6452,0.2188,1.1166
+a,consensus,Hard exudate count,-0.0941,-0.4363,0.2303
+a,consensus,Cotton-wool spot count,0.0101,-0.4581,0.5358
+a,consensus,Microaneurysm area,0.2372,0.0183,0.5076
+a,consensus,Haemorrhage area,1.8961,1.4758,2.387
+a,consensus,Hard exudate area,0.5167,0.2399,0.8834
+a,consensus,Cotton-wool spot area,0.3889,-0.1072,0.8755
+a,consensus,Neovascularization area,3.7073,2.409,6.4523
+a,consensus,Fibrous proliferation area,3.2313,1.2067,5.4867
+a,eyepacs,Microaneurysm presence,-0.1217,-0.2837,0.0311
+a,eyepacs,Haemorrhage presence,0.0349,-0.1203,0.1803
+a,eyepacs,Hard exudate presence,0.0182,-0.1793,0.2071
+a,eyepacs,Cotton-wool spot presence,0.4129,0.1942,0.6333
+a,eyepacs,Microaneurysm count,0.1243,-0.1328,0.3757
+a,eyepacs,Haemorrhage count,0.0595,-0.2774,0.4087
+a,eyepacs,Hard exudate count,-0.0709,-0.3116,0.1638
+a,eyepacs,Cotton-wool spot count,-0.2841,-0.6301,0.0361
+a,eyepacs,Microaneurysm area,0.1577,-0.0758,0.3927
+a,eyepacs,Haemorrhage area,1.371,1.0845,1.6936
+a,eyepacs,Hard exudate area,0.366,0.1307,0.6026
+a,eyepacs,Cotton-wool spot area,0.1582,-0.1779,0.4912
+a,eyepacs,Neovascularization area,1.1705,0.4174,2.1576
+a,eyepacs,Fibrous proliferation area,1.7888,1.192,5.3908
+b,external,Microaneurysm presence,-0.055,-0.0964,-0.0079
+b,external,Haemorrhage presence,-0.0801,-0.125,-0.0338
+b,external,Hard exudate presence,-0.0499,-0.1147,0.0106
+b,external,Cotton-wool spot presence,-0.0449,-0.1089,0.0213
+b,external,Microaneurysm count,0.0234,-0.0409,0.0931
+b,external,Haemorrhage count,0.0269,-0.0634,0.1129
+b,external,Hard exudate count,0.0136,-0.0623,0.0859
+b,external,Cotton-wool spot count,0.0158,-0.0887,0.1144
+b,external,Microaneurysm area,-0.0149,-0.0745,0.0456
+b,external,Haemorrhage area,0.5025,0.4218,0.5849
+b,external,Hard exudate area,0.2494,0.1864,0.3162
+b,external,Cotton-wool spot area,0.1147,0.0199,0.2122
+b,external,Neovascularization area,-0.1741,-0.3545,-0.0088
+b,external,Fibrous proliferation area,0.2728,0.1473,0.4133
+b,single_source,Microaneurysm presence,-0.014,-0.0485,0.0236
+b,single_source,Haemorrhage presence,-0.1462,-0.1795,-0.1153
+b,single_source,Hard exudate presence,-0.0964,-0.1472,-0.0446
+b,single_source,Cotton-wool spot presence,-0.0959,-0.1498,-0.0389
+b,single_source,Microaneurysm count,0.0097,-0.0446,0.0614
+b,single_source,Haemorrhage count,0.1214,0.0478,0.1943
+b,single_source,Hard exudate count,0.039,-0.0201,0.1031
+b,single_source,Cotton-wool spot count,0.1232,0.0296,0.2062
+b,single_source,Microaneurysm area,-0.0586,-0.107,-0.0079
+b,single_source,Haemorrhage area,0.37,0.3008,0.4416
+b,single_source,Hard exudate area,0.329,0.2649,0.3875
+b,single_source,Cotton-wool spot area,0.0247,-0.0597,0.1104
+b,single_source,Neovascularization area,-0.0814,-0.2177,0.0456
+b,single_source,Fibrous proliferation area,0.2194,0.108,0.3627
